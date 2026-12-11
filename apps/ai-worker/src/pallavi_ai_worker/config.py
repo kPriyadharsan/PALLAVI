@@ -65,7 +65,29 @@ class WorkerSettings(BaseSettings):
     embedding_local_files_only: bool = Field(
         default=False, alias="PALLAVI_EMBEDDING_LOCAL_FILES_ONLY"
     )
-    reranker_model: str = Field(default="BAAI/bge-reranker-v2-m3", alias="AI_RERANKER_MODEL")
+    reranker_enabled: bool = Field(default=True, alias="PALLAVI_RERANKER_ENABLED")
+    reranker_provider: str | None = Field(default=None, alias="PALLAVI_RERANKER_PROVIDER")
+    reranker_model: str = Field(
+        default="BAAI/bge-reranker-v2-m3",
+        validation_alias=AliasChoices("PALLAVI_RERANKER_MODEL", "AI_RERANKER_MODEL"),
+    )
+    reranker_device: str = Field(default="cpu", alias="PALLAVI_RERANKER_DEVICE")
+    reranker_model_path: str | None = Field(default=None, alias="PALLAVI_RERANKER_MODEL_PATH")
+    reranker_model_revision: str | None = Field(default=None, alias="PALLAVI_RERANKER_REVISION")
+    reranker_batch_size: int = Field(
+        default=1, ge=1, le=64, alias="PALLAVI_RERANKER_BATCH_SIZE"
+    )
+    reranker_max_length: int = Field(
+        default=512, ge=64, le=8192, alias="PALLAVI_RERANKER_MAX_LENGTH"
+    )
+    reranker_max_candidates: int = Field(
+        default=30, ge=1, le=256, alias="PALLAVI_RERANKER_MAX_CANDIDATES"
+    )
+    reranker_normalize: bool = Field(default=True, alias="PALLAVI_RERANKER_NORMALIZE")
+    reranker_local_files_only: bool = Field(
+        default=False, alias="PALLAVI_RERANKER_LOCAL_FILES_ONLY"
+    )
+    model_residency_policy: str = Field(default="single", alias="PALLAVI_MODEL_RESIDENCY_POLICY")
     lazy_load_models: bool = Field(default=True, alias="AI_LAZY_LOAD_MODELS")
     dense_embedding_dimension: int = Field(default=1024, ge=1, alias="QDRANT_DENSE_VECTOR_SIZE")
 
@@ -128,6 +150,9 @@ class WorkerSettings(BaseSettings):
         "internal_token",
         "embedding_provider",
         "embedding_model_path",
+        "reranker_provider",
+        "reranker_model_path",
+        "reranker_model_revision",
         "extraction_provider",
         "extraction_base_url",
         "extraction_api_key",
@@ -139,6 +164,14 @@ class WorkerSettings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("model_residency_policy")
+    @classmethod
+    def validate_residency_policy(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"single", "shared"}:
+            raise ValueError("PALLAVI_MODEL_RESIDENCY_POLICY must be 'single' or 'shared'")
+        return normalized
 
     @field_validator("extraction_base_url")
     @classmethod

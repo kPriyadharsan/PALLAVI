@@ -4,8 +4,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use pallavi_domain::{
-    MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType, OutboxEvent, OutboxEventId,
-    OutboxStatus, SourceKind, validate_collection_name,
+    MemoryId, MemoryLifecycleStatus, MemoryRecord, MemorySource, MemorySourceId, MemoryType,
+    NewVersionInput, OutboxEvent, OutboxEventId, OutboxStatus, SourceKind,
+    validate_collection_name,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -43,8 +44,21 @@ pub trait DependencyProbe: Send + Sync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListMemoriesQuery {
     pub memory_type: Option<MemoryType>,
+    pub lifecycle_status: Option<MemoryLifecycleStatus>,
+    pub include_historical: bool,
     pub limit: u32,
     pub offset: u32,
+}
+
+/// Optional PostgreSQL query for explicit historical / point-in-time retrieval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoricalSearchQuery {
+    pub query: String,
+    pub memory_type: Option<MemoryType>,
+    pub source: Option<String>,
+    pub tags: Vec<String>,
+    pub as_of: Option<DateTime<Utc>>,
+    pub limit: u32,
 }
 
 /// Paginated slice of authoritative [`MemoryRecord`]s.
@@ -82,6 +96,22 @@ pub trait MemoryRepository: Send + Sync {
     ) -> Result<Vec<MemoryRecord>, ApplicationError>;
 
     async fn list_page(&self, query: ListMemoriesQuery) -> Result<MemoryPage, ApplicationError>;
+
+    /// Fetches all preserved versions sharing the lineage of `id`, ordered oldest-to-newest.
+    async fn find_history_by_memory_id(
+        &self,
+        id: MemoryId,
+    ) -> Result<Vec<MemoryRecord>, ApplicationError> {
+        Ok(self.find_by_id(id).await?.into_iter().collect())
+    }
+
+    /// Queries non-active or point-in-time historical records directly from PostgreSQL.
+    async fn search_historical(
+        &self,
+        _query: &HistoricalSearchQuery,
+    ) -> Result<Vec<MemoryRecord>, ApplicationError> {
+        Ok(Vec::new())
+    }
 
     async fn delete(&self, id: MemoryId) -> Result<bool, ApplicationError>;
 }
@@ -202,6 +232,33 @@ pub trait IdempotencyStore: Send + Sync {
     async fn fail_request(&self, lease: &IdempotencyLease) -> Result<(), ApplicationError>;
 }
 
+/// Outcome of atomically superseding a memory with a newer version.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryVersionTransition {
+    pub superseded_memory: MemoryRecord,
+    pub new_version: MemoryRecord,
+    pub outbox_event_ids: Vec<OutboxEventId>,
+}
+
+/// Outcome of explicitly archiving a memory record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryArchiveTransition {
+    pub archived_memory: MemoryRecord,
+    pub outbox_event_id: Option<OutboxEventId>,
+    pub already_archived: bool,
+}
+
+/// Closure that serializes a completed version transition into a cached HTTP JSON payload.
+pub type VersionIdempotencyFormatter =
+    Box<dyn FnOnce(&MemoryVersionTransition) -> Result<Value, ApplicationError> + Send>;
+
+/// Deferred idempotency completion built once the transactional version transition succeeds.
+pub struct DeferredVersionIdempotency {
+    pub lease: IdempotencyLease,
+    pub status_code: u16,
+    pub format_body: VersionIdempotencyFormatter,
+}
+
 /// Atomic unit-of-work contract ensuring sources, memories, outbox events, and idempotency commit together.
 #[async_trait]
 pub trait TransactionalMemoryStore: Send + Sync {
@@ -220,6 +277,29 @@ pub trait TransactionalMemoryStore: Send + Sync {
         events: &[OutboxEvent],
         idempotency: Option<&IdempotencyCompletion>,
     ) -> Result<(), ApplicationError>;
+
+    async fn create_memory_version(
+        &self,
+        target_memory_id: MemoryId,
+        new_source: Option<&MemorySource>,
+        version_input: &NewVersionInput,
+        idempotency: Option<DeferredVersionIdempotency>,
+    ) -> Result<MemoryVersionTransition, ApplicationError> {
+        let _ = (target_memory_id, new_source, version_input, idempotency);
+        Err(ApplicationError::Configuration(
+            "memory versioning is not implemented for this store".to_owned(),
+        ))
+    }
+
+    async fn archive_memory_with_event(
+        &self,
+        memory_id: MemoryId,
+    ) -> Result<Option<MemoryArchiveTransition>, ApplicationError> {
+        let _ = memory_id;
+        Err(ApplicationError::Configuration(
+            "memory archiving is not implemented for this store".to_owned(),
+        ))
+    }
 
     async fn delete_memory_with_event(
         &self,
@@ -551,7 +631,33 @@ pub struct RerankResult {
     pub score: f32,
 }
 
-/// Contract for semantic reranking providers (implemented in Milestone 03+).
+/// Full reranking response including model provenance metadata.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RerankOutput {
+    pub model: String,
+    #[serde(default)]
+    pub model_revision: Option<String>,
+    pub results: Vec<RerankResult>,
+    #[serde(default)]
+    pub metadata: Value,
+}
+
+/// Non-secret availability report for the optional cross-encoder reranker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RerankHealth {
+    pub configured: bool,
+    pub available: bool,
+    pub status: String,
+    pub provider: Option<String>,
+    pub model: String,
+    pub model_revision: Option<String>,
+    pub device: String,
+    pub model_path: Option<String>,
+    pub residency_policy: String,
+    pub detail: String,
+}
+
+/// Contract for semantic reranking providers (implemented via Python AI worker in Milestone 04+).
 #[async_trait]
 pub trait RerankProvider: Send + Sync {
     async fn rerank(
@@ -560,4 +666,36 @@ pub trait RerankProvider: Send + Sync {
         candidates: Vec<RerankCandidate>,
         top_n: usize,
     ) -> Result<Vec<RerankResult>, ApplicationError>;
+
+    /// Executes reranking and returns model provenance metadata alongside scored candidates.
+    async fn rerank_with_metadata(
+        &self,
+        query: &str,
+        candidates: Vec<RerankCandidate>,
+        top_n: usize,
+    ) -> Result<RerankOutput, ApplicationError> {
+        let results = self.rerank(query, candidates, top_n).await?;
+        Ok(RerankOutput {
+            model: "unknown".to_owned(),
+            model_revision: None,
+            results,
+            metadata: Value::Null,
+        })
+    }
+
+    /// Probes non-secret reranker configuration and availability.
+    async fn health(&self) -> RerankHealth {
+        RerankHealth {
+            configured: false,
+            available: false,
+            status: "unconfigured".to_owned(),
+            provider: None,
+            model: "BAAI/bge-reranker-v2-m3".to_owned(),
+            model_revision: None,
+            device: "unknown".to_owned(),
+            model_path: None,
+            residency_policy: "single".to_owned(),
+            detail: "reranker provider not configured".to_owned(),
+        }
+    }
 }

@@ -3,9 +3,9 @@
 **PALLAVI** is a modular, local-first Personal AI Agent infrastructure engineered with a **Rust (Edition 2024)** core, a **Python 3.12+ FastAPI** AI/ML inference worker, **PostgreSQL** as the authoritative structured memory store, and **Qdrant** as the vector search index.
 
 > **Repository:** <https://github.com/kPriyadharsan/PALLAVI>  
-> **Current Phase:** Milestones 01–03 (Foundation, Intelligent Ingestion, Crash Recovery & Semantic Vector Retrieval)  
+> **Current Phase:** Milestones 01–05.1 (Foundation, Ingestion, Crash Recovery, Semantic Retrieval, Reranking, Context Assembly & Temporal Lifecycle)  
 > **Architecture Reference:** [docs/architecture.md](docs/architecture.md)  
-> **Semantic Memory Learning Guide:** [docs/semantic_memory.md](docs/semantic_memory.md)
+> **Guides:** [Semantic Memory](docs/semantic_memory.md) | [Reranking](docs/reranking.md) | [Context Assembly](docs/context_assembly.md) | [Lifecycle & Versioning](docs/lifecycle_versioning.md)
 
 ---
 
@@ -16,8 +16,8 @@
 | **Domain** | [`crates/domain`](crates/domain) | Pure entities (`MemoryRecord`, `MemorySource`, `MemoryCandidate`, `OutboxEvent`, `ValidatedDocument`), validation rules, deduplication, and `DomainError`. Zero DB or HTTP dependencies. |
 | **Application** | [`crates/application`](crates/application) | Repository ports, `OutboxRepository`, `TransactionalMemoryStore`, `ExtractionProvider`, `VectorStore`, and ingestion/CRUD use cases. |
 | **Infrastructure** | [`crates/infrastructure`](crates/infrastructure) | Env config (with secret redaction), structured tracing, SQLx PostgreSQL stores & migrations, Qdrant gRPC adapter, and AI worker HTTP client. |
-| **Rust API** | [`apps/api`](apps/api) | Axum HTTP server (`/api/v1/health/*`, `/api/v1/memories*`, `/api/v1/memories/search`, `/api/v1/memories/reindex`, `/api/v1/ingestion/health`, `/api/v1/indexing/health`), background outbox indexer, Tower middleware, and Utoipa OpenAPI/Swagger UI. |
-| **Python AI Worker** | [`apps/ai-worker`](apps/ai-worker) | Independent FastAPI service with versioned extraction prompts (`llm/prompts/`), OpenAI-compatible structured JSON extraction, safe document text extraction (`txt`, `md`, text `pdf`), and lazy `BAAI/bge-m3` dense + sparse embeddings (`/api/v1/embeddings`). |
+| **Rust API** | [`apps/api`](apps/api) | Axum HTTP server (`/api/v1/health/*`, `/api/v1/memories*`, `/api/v1/memories/{id}/versions`, `/api/v1/memories/{id}/history`, `/api/v1/memories/{id}/archive`, `/api/v1/memories/search`, `/api/v1/memories/context`, `/api/v1/memories/reindex`, `/api/v1/ingestion/health`, `/api/v1/indexing/health`), background outbox indexer, Tower middleware, and Utoipa OpenAPI/Swagger UI. |
+| **Python AI Worker** | [`apps/ai-worker`](apps/ai-worker) | Independent FastAPI service with versioned extraction prompts (`llm/prompts/`), OpenAI-compatible structured JSON extraction, safe document text extraction (`txt`, `md`, text `pdf`), lazy `BAAI/bge-m3` embeddings (`/api/v1/embeddings`), and optional `BAAI/bge-reranker-v2-m3` reranking (`/api/v1/rerank`) under single-model RAM residency coordination. |
 | **Migrations** | [`infrastructure/postgres/migrations`](infrastructure/postgres/migrations) | Authoritative SQLx migrations (`memory_sources`, `memories`, `outbox_events`, indexes, constraints, and triggers). |
 
 ---
@@ -283,6 +283,34 @@ Invoke-RestMethod `
 
 ---
 
+## Cross-Encoder Reranking & Context Assembly (Milestone 04)
+
+- **Optional Reranking (`BAAI/bge-reranker-v2-m3`)**: Refines M03 RRF shortlists via Python `POST /api/v1/rerank`. When unconfigured, unavailable, or out of memory, search and context assembly fall back cleanly to M03 RRF (`ranking_source: "hybrid_rrf_fallback"`) with no fabricated scores.
+- **CPU-Safe Single-Model Residency**: On ~8 GB RAM systems, `PALLAVI_MODEL_RESIDENCY_POLICY=single` automatically unloads `BAAI/bge-m3` before loading `BAAI/bge-reranker-v2-m3` (and vice versa). See [`docs/reranking.md`](docs/reranking.md).
+- **Token-Budget Context Assembly**: `POST /api/v1/memories/context` ranks candidates using relevance-gated priority scoring (`weight_relevance * relevance + relevance * (...)`), reserves system and query budgets, reports honest `estimated` vs `exact` token counts without conflating BGE-M3 tokens with future generation LLMs, and records non-destructive overlap suggestions. See [`docs/context_assembly.md`](docs/context_assembly.md).
+
+```powershell
+# Optional opt-in download for BAAI/bge-reranker-v2-m3 (~2.19 GB, CPU-only)
+$env:HF_HOME = "E:/PALLAVI-model-cache/huggingface"
+.\.venv\Scripts\python.exe -c "from FlagEmbedding import FlagReranker; FlagReranker('BAAI/bge-reranker-v2-m3', use_fp16=False, devices=['cpu'])"
+
+# Assemble token-budget-bounded context for future agent reasoning
+$ctxBody = @{
+    query            = "Which technologies and databases power PALLAVI?"
+    max_memories     = 10
+    token_budget     = 2500
+    enable_reranking = $true
+} | ConvertTo-Json
+
+Invoke-RestMethod `
+    -Method Post `
+    -Uri "http://127.0.0.1:8080/api/v1/memories/context" `
+    -ContentType "application/json" `
+    -Body $ctxBody | ConvertTo-Json -Depth 6
+```
+
+---
+
 ## Verification & Tests
 
 Run all formatting, Clippy, Rust unit/API tests, and Python tests:
@@ -315,6 +343,15 @@ cargo test -p pallavi-infrastructure --test qdrant_semantic -- --ignored
 
 # 4. Real BAAI/bge-m3 semantic test (isolated DB + ephemeral pallavi_real_bge_* collection; requires .[embeddings], local weights & running AI worker)
 cargo test -p pallavi-infrastructure --test real_bge_m3 -- --ignored
+
+# 5. Live M04 context assembly + reranking fallback test (isolated DB + ephemeral pallavi_it_m04_* collection)
+cargo test -p pallavi-infrastructure --test context_reranking isolated_context_reranking_and_rrf_fallback -- --ignored
+
+# 6. Optional real BAAI/bge-reranker-v2-m3 end-to-end test (requires downloaded reranker weights + running AI worker)
+cargo test -p pallavi-infrastructure --test context_reranking real_bge_reranker_end_to_end -- --ignored
+
+# 7. Live M05.1 temporal versioning, concurrent update & lifecycle outbox integration test (isolated DB + ephemeral pallavi_it_m05_* collection)
+cargo test -p pallavi-infrastructure --test lifecycle_versioning -- --ignored
 ```
 
 To run all unit + isolated integration checks together:

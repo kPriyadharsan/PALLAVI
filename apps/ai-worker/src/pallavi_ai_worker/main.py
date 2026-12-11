@@ -20,6 +20,7 @@ from pallavi_ai_worker.services import (
     BgeM3EmbeddingService,
     BgeRerankerService,
     MemoryExtractionService,
+    ModelResidencyCoordinator,
 )
 
 logger = logging.getLogger("pallavi_ai_worker")
@@ -41,17 +42,18 @@ def create_app(
     *,
     extraction_service: MemoryExtractionService | None = None,
     embedding_service: BgeM3EmbeddingService | None = None,
+    rerank_service: BgeRerankerService | None = None,
 ) -> FastAPI:
     """Constructs the FastAPI AI worker application with lazy model services."""
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
 
+    residency = ModelResidencyCoordinator(policy=resolved_settings.model_residency_policy)
     services = WorkerServices(
-        embeddings=embedding_service or BgeM3EmbeddingService.from_settings(resolved_settings),
-        reranker=BgeRerankerService(
-            model_name=resolved_settings.reranker_model,
-            lazy_load=resolved_settings.lazy_load_models,
-        ),
+        embeddings=embedding_service
+        or BgeM3EmbeddingService.from_settings(resolved_settings, residency=residency),
+        reranker=rerank_service
+        or BgeRerankerService.from_settings(resolved_settings, residency=residency),
         extraction=extraction_service or MemoryExtractionService.from_settings(resolved_settings),
     )
 

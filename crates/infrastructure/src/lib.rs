@@ -11,9 +11,9 @@ pub mod telemetry;
 
 pub use ai_worker::HttpAiWorkerClient;
 pub use config::{
-    AiWorkerConfig, AppConfig, ConfigError, CorsConfig, DatabaseConfig, Environment,
-    IndexingConfig, IngestionConfig, LogFormat, QdrantConfig, RedactedString, ServerConfig,
-    TestDatabaseConfig, TestInfraConfig, configured_dev_database_name_from_env,
+    AiWorkerConfig, AppConfig, ConfigError, ContextConfig, CorsConfig, DatabaseConfig, Environment,
+    IndexingConfig, IngestionConfig, LogFormat, QdrantConfig, RedactedString, RerankConfig,
+    ServerConfig, TestDatabaseConfig, TestInfraConfig, configured_dev_database_name_from_env,
     validate_test_database_identity,
 };
 pub use postgres::{

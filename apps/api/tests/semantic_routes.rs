@@ -8,15 +8,18 @@ use axum::http::{Method, Request, StatusCode};
 use pallavi_api::build_router;
 use pallavi_api::state::{AppState, MemoryServices, SemanticServices};
 use pallavi_application::{
-    ApplicationError, CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase,
-    DenseSparseEmbedding, DependencyCheckResult, DependencyHealthState, DependencyProbe,
-    EmbeddingBatchResult, EmbeddingHealth, EmbeddingInput, EmbeddingProvider, ExtractionHealth,
-    ExtractionProvider, ExtractionRequest, ExtractionResponse, GetIndexingHealthUseCase,
-    GetIngestionHealthUseCase, GetMemoryUseCase, IdempotencyCompletion, IngestMemoryUseCase,
-    ListMemoriesQuery, ListMemoriesUseCase, MemoryPage, MemoryRepository, OutboxRepository,
-    OutboxStats, ReindexMemoriesUseCase, SearchMemoriesUseCase, SparseVectorData,
-    TransactionalMemoryStore, VectorCollectionSpec, VectorCollectionStatus, VectorDistanceMetric,
-    VectorFilter, VectorSearchHit, VectorSearchQuery, VectorStore, VectorUpsertPoint,
+    ApplicationError, ArchiveMemoryUseCase, AssembleContextUseCase, CheckReadinessUseCase,
+    ConservativeEstimatedTokenCounter, ContextAssemblyPolicy, CreateManualMemoryUseCase,
+    CreateMemoryVersionUseCase, DeleteMemoryUseCase, DenseSparseEmbedding, DependencyCheckResult,
+    DependencyHealthState, DependencyProbe, EmbeddingBatchResult, EmbeddingHealth, EmbeddingInput,
+    EmbeddingProvider, ExtractionHealth, ExtractionProvider, ExtractionRequest, ExtractionResponse,
+    GetIndexingHealthUseCase, GetIngestionHealthUseCase, GetMemoryHistoryUseCase, GetMemoryUseCase,
+    IdempotencyCompletion, IngestMemoryUseCase, ListMemoriesQuery, ListMemoriesUseCase, MemoryPage,
+    MemoryRepository, OutboxRepository, OutboxStats, ReindexMemoriesUseCase, RerankCandidate,
+    RerankHealth, RerankOutput, RerankProvider, RerankResult, SearchMemoriesUseCase,
+    SparseVectorData, TransactionalMemoryStore, VectorCollectionSpec, VectorCollectionStatus,
+    VectorDistanceMetric, VectorFilter, VectorSearchHit, VectorSearchQuery, VectorStore,
+    VectorUpsertPoint,
 };
 use pallavi_domain::{
     DEFAULT_MAX_DOCUMENT_BYTES, MemoryId, MemoryRecord, MemoryType, NewMemoryRecord, OutboxEvent,
@@ -76,6 +79,7 @@ struct InMemorySemanticStore {
     outbox: Mutex<Vec<OutboxEvent>>,
     points: Mutex<HashMap<MemoryId, VectorUpsertPoint>>,
     embedding_available: Mutex<bool>,
+    rerank_should_fail: Mutex<bool>,
 }
 
 #[async_trait]
@@ -403,26 +407,40 @@ fn build_semantic_app(embedding_available: bool) -> (axum::Router, Arc<InMemoryS
     ]));
     let memory_services = MemoryServices {
         create_manual: Arc::new(CreateManualMemoryUseCase::new(store.clone())),
+        create_version: Arc::new(CreateMemoryVersionUseCase::new(store.clone())),
         ingest: Arc::new(IngestMemoryUseCase::new(
             extractor.clone(),
             store.clone(),
             DEFAULT_MAX_DOCUMENT_BYTES,
         )),
         get: Arc::new(GetMemoryUseCase::new(store.clone())),
+        get_history: Arc::new(GetMemoryHistoryUseCase::new(store.clone())),
         list: Arc::new(ListMemoriesUseCase::new(store.clone())),
+        archive: Arc::new(ArchiveMemoryUseCase::new(store.clone())),
         delete: Arc::new(DeleteMemoryUseCase::new(store.clone(), store.clone())),
         ingestion_health: Arc::new(GetIngestionHealthUseCase::new(extractor)),
         idempotency: None,
         max_document_bytes: DEFAULT_MAX_DOCUMENT_BYTES,
     };
-    let semantic_services = SemanticServices {
-        search: Arc::new(SearchMemoriesUseCase::new(
+    let search_uc = Arc::new(
+        SearchMemoriesUseCase::new(
             store.clone(),
             store.clone(),
             store.clone(),
             spec.clone(),
             60,
-        )),
+        )
+        .with_reranker(store.clone(), true, 25),
+    );
+    let context_uc = Arc::new(AssembleContextUseCase::new(
+        search_uc.clone(),
+        Arc::new(ConservativeEstimatedTokenCounter),
+        ContextAssemblyPolicy::default(),
+        60,
+    ));
+    let semantic_services = SemanticServices {
+        search: search_uc,
+        context: context_uc,
         reindex: Arc::new(ReindexMemoriesUseCase::new(
             store.clone(),
             store.clone(),
@@ -431,12 +449,15 @@ fn build_semantic_app(embedding_available: bool) -> (axum::Router, Arc<InMemoryS
             spec.clone(),
             50,
         )),
-        indexing_health: Arc::new(GetIndexingHealthUseCase::new(
-            store.clone(),
-            store.clone(),
-            store.clone(),
-            spec.collection_name,
-        )),
+        indexing_health: Arc::new(
+            GetIndexingHealthUseCase::new(
+                store.clone(),
+                store.clone(),
+                store.clone(),
+                spec.collection_name,
+            )
+            .with_reranker(store.clone()),
+        ),
     };
 
     let state = AppState::with_memory_services(readiness, memory_services)
@@ -505,13 +526,14 @@ async fn reindex_search_and_indexing_health_routes_work_end_to_end() {
     assert_eq!(search_res.status(), StatusCode::OK);
     let search_json = json_body(search_res).await;
     assert_eq!(search_json["retrieval_method"], "hybrid_rrf");
+    assert_eq!(search_json["ranking_source"], "cross_encoder_reranked");
     assert_eq!(search_json["results"].as_array().unwrap().len(), 1);
     assert_eq!(
         search_json["results"][0]["memory"]["id"],
         mem.id.as_uuid().to_string()
     );
 
-    // Indexing health and OpenAPI include Milestone 03 routes
+    // Indexing health and OpenAPI include semantic & context routes
     let health_res = app
         .clone()
         .oneshot(
@@ -527,6 +549,8 @@ async fn reindex_search_and_indexing_health_routes_work_end_to_end() {
     let health_json = json_body(health_res).await;
     assert_eq!(health_json["operational"], true);
     assert_eq!(health_json["status"], "operational");
+    assert_eq!(health_json["context_assembly_operational"], true);
+    assert_eq!(health_json["reranker"]["status"], "ready");
 
     let spec_res = app
         .oneshot(
@@ -540,8 +564,219 @@ async fn reindex_search_and_indexing_health_routes_work_end_to_end() {
         .unwrap();
     let spec_json = json_body(spec_res).await;
     assert!(spec_json["paths"]["/api/v1/memories/search"].is_object());
+    assert!(spec_json["paths"]["/api/v1/memories/context"].is_object());
     assert!(spec_json["paths"]["/api/v1/memories/reindex"].is_object());
     assert!(spec_json["paths"]["/api/v1/indexing/health"].is_object());
+}
+
+#[tokio::test]
+async fn context_assembly_route_selects_within_budget_and_preserves_provenance() {
+    let (app, store) = build_semantic_app(true);
+
+    let mem = MemoryRecord::new(NewMemoryRecord {
+        memory_type: MemoryType::Preference,
+        content: "User prefers Rust and Qdrant for PALLAVI.".to_owned(),
+        source: "manual".to_owned(),
+        source_id: None,
+        importance: 0.9,
+        confidence: 1.0,
+        metadata: json!({"tags": ["rust"]}),
+    })
+    .unwrap();
+    store.insert(&mem).await.unwrap();
+
+    let reindex_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/memories/reindex")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"mode": "missing_only"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reindex_res.status(), StatusCode::OK);
+
+    let ctx_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/memories/context")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "query": "rust vector memory",
+                        "max_memories": 5,
+                        "token_budget": 1200,
+                        "enable_reranking": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ctx_res.status(), StatusCode::OK);
+    let ctx_json = json_body(ctx_res).await;
+    assert_eq!(ctx_json["token_count_method"], "estimated");
+    assert_eq!(ctx_json["ranking_source"], "cross_encoder_reranked");
+    assert!(
+        ctx_json["token_count"].as_u64().unwrap()
+            <= ctx_json["available_memory_budget"].as_u64().unwrap()
+    );
+    assert_eq!(
+        ctx_json["selected_memory_ids"][0],
+        mem.id.as_uuid().to_string()
+    );
+    assert!(
+        ctx_json["assembled_context"]
+            .as_str()
+            .unwrap()
+            .contains("Rust and Qdrant")
+    );
+}
+
+#[async_trait]
+impl RerankProvider for InMemorySemanticStore {
+    async fn rerank(
+        &self,
+        query: &str,
+        candidates: Vec<RerankCandidate>,
+        top_n: usize,
+    ) -> Result<Vec<RerankResult>, ApplicationError> {
+        Ok(self
+            .rerank_with_metadata(query, candidates, top_n)
+            .await?
+            .results)
+    }
+
+    async fn rerank_with_metadata(
+        &self,
+        _query: &str,
+        candidates: Vec<RerankCandidate>,
+        top_n: usize,
+    ) -> Result<RerankOutput, ApplicationError> {
+        if *self.rerank_should_fail.lock().unwrap() {
+            return Err(ApplicationError::ExternalService(
+                "reranker model unavailable".to_owned(),
+            ));
+        }
+        let mut results: Vec<RerankResult> = candidates
+            .into_iter()
+            .enumerate()
+            .map(|(idx, c)| RerankResult {
+                id: c.id,
+                #[allow(clippy::cast_precision_loss)]
+                score: 0.95 - (idx as f32 * 0.05),
+            })
+            .collect();
+        results.truncate(top_n);
+        Ok(RerankOutput {
+            model: "BAAI/bge-reranker-v2-m3".to_owned(),
+            model_revision: Some("stub-rev".to_owned()),
+            results,
+            metadata: json!({"device": "cpu"}),
+        })
+    }
+
+    async fn health(&self) -> RerankHealth {
+        let ready =
+            *self.embedding_available.lock().unwrap() && !*self.rerank_should_fail.lock().unwrap();
+        if ready {
+            RerankHealth {
+                configured: true,
+                available: true,
+                status: "ready".to_owned(),
+                provider: Some("bge_reranker".to_owned()),
+                model: "BAAI/bge-reranker-v2-m3".to_owned(),
+                model_revision: Some("stub-rev".to_owned()),
+                device: "cpu".to_owned(),
+                model_path: None,
+                residency_policy: "single".to_owned(),
+                detail: "reranker model loaded".to_owned(),
+            }
+        } else {
+            RerankHealth {
+                configured: false,
+                available: false,
+                status: "unconfigured".to_owned(),
+                provider: None,
+                model: "BAAI/bge-reranker-v2-m3".to_owned(),
+                model_revision: None,
+                device: "cpu".to_owned(),
+                model_path: None,
+                residency_policy: "single".to_owned(),
+                detail: "reranker not configured".to_owned(),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn context_assembly_falls_back_to_rrf_when_reranker_fails() {
+    let (app, store) = build_semantic_app(true);
+    *store.rerank_should_fail.lock().unwrap() = true;
+
+    let mem = MemoryRecord::new(NewMemoryRecord {
+        memory_type: MemoryType::Fact,
+        content: "PostgreSQL remains the authoritative memory database in PALLAVI.".to_owned(),
+        source: "manual".to_owned(),
+        source_id: None,
+        importance: 0.85,
+        confidence: 1.0,
+        metadata: json!({"tags": ["postgres"]}),
+    })
+    .unwrap();
+    store.insert(&mem).await.unwrap();
+
+    let reindex_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/memories/reindex")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"mode": "missing_only"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reindex_res.status(), StatusCode::OK);
+
+    let ctx_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/memories/context")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "query": "rust memory database",
+                        "max_memories": 5,
+                        "token_budget": 1000,
+                        "enable_reranking": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ctx_res.status(), StatusCode::OK);
+    let ctx_json = json_body(ctx_res).await;
+    assert_eq!(ctx_json["ranking_source"], "hybrid_rrf_fallback");
+    assert!(
+        ctx_json["fallback_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unavailable")
+    );
+    assert_eq!(
+        ctx_json["selected_memory_ids"][0],
+        mem.id.as_uuid().to_string()
+    );
 }
 
 #[tokio::test]

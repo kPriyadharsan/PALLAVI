@@ -1,4 +1,4 @@
-# PALLAVI System Architecture (Milestones 01–03)
+# PALLAVI System Architecture (Milestones 01–05.1)
 
 ## Vision & Principles
 
@@ -108,6 +108,22 @@ PostgreSQL TX: memory + outbox_events (memory.created)
 
 ### 5. Integration Test Isolation (Milestone 03.1)
 
-- Live PostgreSQL, Qdrant, and BGE-M3 integration tests (`postgres_ingestion`, `qdrant_semantic`, `real_bge_m3`) strictly require `PALLAVI_TEST_DATABASE_URL` and **never** fall back to dev `DATABASE_URL` or `POSTGRES_DB`.
+- Live PostgreSQL, Qdrant, and BGE-M3 integration tests (`postgres_ingestion`, `qdrant_semantic`, `real_bge_m3`, `context_reranking`) strictly require `PALLAVI_TEST_DATABASE_URL` and **never** fall back to dev `DATABASE_URL` or `POSTGRES_DB`.
 - `AppConfig::test_database_from_env()` and runtime `SELECT current_database()` identity checks refuse execution against `pallavi_memory`, `sallavi_memory`, `postgres`, `template0`, `template1`, any configured dev DB name, or any database name lacking `"test"`.
-- Outbox-mutating test runs synchronize cleanly via a dedicated PostgreSQL session advisory lock on `PALLAVI_TEST_DATABASE_URL`, isolate Qdrant using ephemeral `pallavi_it_*` / `pallavi_real_bge_*` collections, and deterministically clean up tracked test rows and ephemeral Qdrant collections even on failure.
+- Outbox-mutating test runs synchronize cleanly via a dedicated PostgreSQL session advisory lock on `PALLAVI_TEST_DATABASE_URL`, isolate Qdrant using ephemeral `pallavi_it_*` / `pallavi_real_bge_*` / `pallavi_real_rerank_*` collections, and deterministically clean up tracked test rows and ephemeral Qdrant collections even on failure.
+
+---
+
+## Milestone 04: Cross-Encoder Reranking & Context Assembly
+
+- **Cross-Encoder Reranking (`M04.1`)**: Optional `FlagReranker` (`BAAI/bge-reranker-v2-m3`) served by Python `POST /api/v1/rerank` and `GET /api/v1/reranker/health`, coordinated via `ModelResidencyCoordinator` (`PALLAVI_MODEL_RESIDENCY_POLICY=single` unloads `bge-m3` before loading `bge-reranker-v2-m3` on CPU-constrained hardware). Rust `SearchMemoriesUseCase` applies reranking to the RRF shortlist after PostgreSQL hydration and automatically falls back to RRF (`hybrid_rrf` / `hybrid_rrf_fallback`) without fake scores when unavailable. See [`docs/reranking.md`](reranking.md).
+- **Context Assembly & Token Budget Management (`M04.2`)**: `AssembleContextUseCase` (`POST /api/v1/memories/context`) applies relevance-gated priority scoring, reserves system/query token budgets via `TokenCounter` (`Estimated` conservative default vs explicit `Exact` target tokenizer — separate from BGE-M3 tokenization), detects non-destructive near-duplicate overlap suggestions, and formats delimited, provenance-tagged memory blocks. See [`docs/context_assembly.md`](context_assembly.md).
+
+---
+
+## Milestone 05.1: Memory Lifecycle & Temporal Versioning
+
+- **Bitemporal & Versioned Model**: `memories` tracks distinct transaction time (`recorded_at`, `superseded_at`, `archived_at`), optional explicit valid time (`valid_from`, `valid_until` — left `NULL` when unknown), `lifecycle_status` (`active`, `superseded`, `archived`), `lineage_id`, `version`, `supersedes_memory_id`, `superseded_by_memory_id`, and `supersession_reason`.
+- **Atomic Supersession & Race Prevention**: `POST /api/v1/memories/{id}/versions` acquires `FOR UPDATE` row lock in PostgreSQL, marks old active version `superseded`, inserts the new active version (`version + 1`), and commits `memory.superseded` + `memory.created` + optional `Idempotency-Key` completion atomically, backed by unique partial indexes `idx_memories_unique_supersedes` and `idx_memories_lineage_version`.
+- **Qdrant Active Isolation**: Outbox events `memory.superseded` and `memory.archived` delete non-active vectors from Qdrant while `memory.created` verifies `memory.is_active()` before upserting so delayed events never resurrect old versions. Default semantic search and context assembly filter strictly to `Active` records unless `include_historical: true` (or `as_of`) is requested.
+- **Explicit Forgetting vs. Archiving**: `POST /api/v1/memories/{id}/archive` retains PostgreSQL history cleanly; `DELETE /api/v1/memories/{id}` removes user-deleted content from PostgreSQL and Qdrant with `ON DELETE SET NULL` preserving version-chain integrity. See [`docs/lifecycle_versioning.md`](lifecycle_versioning.md).

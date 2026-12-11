@@ -3,7 +3,10 @@ use std::str::FromStr;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use pallavi_application::{ReindexMode, SearchMemoriesInput};
+use chrono::{DateTime, Utc};
+use pallavi_application::{
+    AssembleContextInput, ReindexMode, SearchMemoriesInput, TokenCountMethod,
+};
 use pallavi_domain::MemoryType;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -24,17 +27,24 @@ pub struct SearchMemoriesHttpRequest {
     #[schema(example = "manual")]
     pub source: Option<String>,
     pub tags: Option<Vec<String>>,
+    #[schema(example = true)]
+    pub enable_reranking: Option<bool>,
+    pub include_historical: Option<bool>,
+    pub as_of: Option<DateTime<Utc>>,
 }
 
 /// Ranked memory hit returned by hybrid semantic search.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct SearchHitHttpDto {
     pub rank: usize,
+    pub rrf_rank: usize,
     pub rrf_score: f64,
+    pub rerank_score: Option<f32>,
     pub dense_rank: Option<usize>,
     pub dense_score: Option<f32>,
     pub sparse_rank: Option<usize>,
     pub sparse_score: Option<f32>,
+    pub historical: bool,
     pub memory: MemoryDto,
 }
 
@@ -43,10 +53,95 @@ pub struct SearchHitHttpDto {
 pub struct SearchMemoriesHttpResponse {
     pub query: String,
     pub retrieval_method: String,
+    pub ranking_source: String,
+    pub fallback_reason: Option<String>,
+    pub rerank_model: Option<String>,
+    pub rerank_model_revision: Option<String>,
     pub collection: String,
     pub latency_ms: u64,
     pub total_candidates: usize,
     pub results: Vec<SearchHitHttpDto>,
+}
+
+/// Request payload for `POST /api/v1/memories/context`.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct AssembleContextHttpRequest {
+    #[schema(example = "Which technologies are used in my personal AI project?")]
+    pub query: String,
+    #[schema(example = 10)]
+    pub max_memories: Option<u32>,
+    #[schema(example = 2500)]
+    pub token_budget: Option<usize>,
+    #[schema(example = "fact")]
+    pub memory_type: Option<String>,
+    #[schema(example = "manual")]
+    pub source: Option<String>,
+    pub tags: Option<Vec<String>>,
+    #[schema(example = true)]
+    pub enable_reranking: Option<bool>,
+    pub include_historical: Option<bool>,
+    pub as_of: Option<DateTime<Utc>>,
+}
+
+/// Selected memory with full relevance, importance, recency, and provenance metadata.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SelectedContextMemoryHttpDto {
+    pub rrf_rank: usize,
+    pub rrf_score: f64,
+    pub rerank_score: Option<f32>,
+    pub relevance_score: f64,
+    pub importance_score: f64,
+    pub recency_score: f64,
+    pub confidence_score: f64,
+    pub priority_score: f64,
+    pub tokens_used: usize,
+    pub historical: bool,
+    pub memory: MemoryDto,
+}
+
+/// Candidate retrieved by semantic search but excluded from assembled context.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ExcludedContextCandidateHttpDto {
+    pub memory_id: String,
+    pub priority_score: f64,
+    pub relevance_score: f64,
+    pub tokens_needed: usize,
+    pub reason: String,
+}
+
+/// Non-destructive overlap notice surfaced as metadata without altering stored memories.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DuplicateOverlapSuggestionHttpDto {
+    pub memory_id: String,
+    pub overlaps_with_memory_id: String,
+    pub similarity: f64,
+    pub reason: String,
+}
+
+/// Token-budget-aware assembled context returned by `POST /api/v1/memories/context`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AssembleContextHttpResponse {
+    pub query: String,
+    pub assembled_context: String,
+    pub selected_memories: Vec<SelectedContextMemoryHttpDto>,
+    pub selected_memory_ids: Vec<String>,
+    pub excluded_candidates: Vec<ExcludedContextCandidateHttpDto>,
+    pub overlap_suggestions: Vec<DuplicateOverlapSuggestionHttpDto>,
+    pub token_count: usize,
+    pub token_count_method: String,
+    pub tokenizer_name: String,
+    pub configured_token_budget: usize,
+    pub reserved_system_tokens: usize,
+    pub reserved_query_tokens: usize,
+    pub available_memory_budget: usize,
+    pub remaining_token_budget: usize,
+    pub retrieval_method: String,
+    pub ranking_source: String,
+    pub fallback_reason: Option<String>,
+    pub rerank_model: Option<String>,
+    pub rerank_model_revision: Option<String>,
+    pub scoring_formula: String,
+    pub latency_ms: u64,
 }
 
 /// Request payload for `POST /api/v1/memories/reindex`.
@@ -103,13 +198,32 @@ pub struct OutboxStatsDto {
     pub dead_letter: u64,
 }
 
-/// Combined health report for embeddings, Qdrant index, and outbox processing.
+/// Non-secret optional cross-encoder reranker worker status snapshot.
 #[derive(Debug, Serialize, ToSchema)]
+pub struct RerankHealthDto {
+    pub configured: bool,
+    pub available: bool,
+    pub status: String,
+    pub provider: Option<String>,
+    pub model: String,
+    pub model_revision: Option<String>,
+    pub device: String,
+    pub model_path: Option<String>,
+    pub residency_policy: String,
+    pub detail: String,
+}
+
+/// Combined health report for embeddings, reranker, Qdrant index, and outbox processing.
+#[derive(Debug, Serialize, ToSchema)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct IndexingHealthHttpResponse {
     pub operational: bool,
     pub status: String,
     pub detail: String,
+    pub context_assembly_operational: bool,
+    pub rrf_fallback_active: bool,
     pub embeddings: EmbeddingHealthDto,
+    pub reranker: Option<RerankHealthDto>,
     pub vector_index: VectorIndexStatusDto,
     pub outbox: OutboxStatsDto,
     pub outbox_degraded: bool,
@@ -159,6 +273,9 @@ pub async fn search_memories(
             memory_type,
             source: body.source,
             tags: body.tags.unwrap_or_default(),
+            enable_reranking: body.enable_reranking,
+            include_historical: body.include_historical.unwrap_or(false),
+            as_of: body.as_of,
         })
         .await?;
 
@@ -167,11 +284,14 @@ pub async fn search_memories(
         .into_iter()
         .map(|hit| SearchHitHttpDto {
             rank: hit.rank,
+            rrf_rank: hit.rrf_rank,
             rrf_score: hit.rrf_score,
+            rerank_score: hit.rerank_score,
             dense_rank: hit.dense_rank,
             dense_score: hit.dense_score,
             sparse_rank: hit.sparse_rank,
             sparse_score: hit.sparse_score,
+            historical: hit.historical,
             memory: MemoryDto::from(&hit.memory),
         })
         .collect();
@@ -181,10 +301,131 @@ pub async fn search_memories(
         Json(SearchMemoriesHttpResponse {
             query: result.query,
             retrieval_method: result.retrieval_method,
+            ranking_source: result.ranking_source,
+            fallback_reason: result.fallback_reason,
+            rerank_model: result.rerank_model,
+            rerank_model_revision: result.rerank_model_revision,
             collection: result.collection,
             latency_ms: result.latency_ms,
             total_candidates: result.total_candidates,
             results,
+        }),
+    ))
+}
+
+/// Assembles prioritized, provenance-preserving, token-budgeted memory context.
+#[utoipa::path(
+    post,
+    path = "/api/v1/memories/context",
+    tag = "memories",
+    request_body = AssembleContextHttpRequest,
+    responses(
+        (status = 200, description = "Token-budget-aware assembled memory context", body = AssembleContextHttpResponse),
+        (status = 400, description = "Invalid context query, budget, or filter", body = ErrorResponse),
+        (status = 502, description = "Embedding worker error", body = ErrorResponse),
+        (status = 503, description = "Vector store or database unavailable", body = ErrorResponse)
+    )
+)]
+pub async fn assemble_context(
+    State(state): State<AppState>,
+    Json(body): Json<AssembleContextHttpRequest>,
+) -> Result<(StatusCode, Json<AssembleContextHttpResponse>), ApiError> {
+    let services = require_semantic_services(&state)?;
+
+    let memory_type = match body.memory_type {
+        Some(raw) if !raw.trim().is_empty() => Some(MemoryType::from_str(&raw).map_err(|err| {
+            ApiError::new(StatusCode::BAD_REQUEST, "validation_error", err.to_string())
+        })?),
+        _ => None,
+    };
+
+    let result = services
+        .context
+        .execute(AssembleContextInput {
+            query: body.query,
+            max_memories: body.max_memories,
+            token_budget: body.token_budget,
+            memory_type,
+            source: body.source,
+            tags: body.tags.unwrap_or_default(),
+            enable_reranking: body.enable_reranking,
+            include_historical: body.include_historical.unwrap_or(false),
+            as_of: body.as_of,
+        })
+        .await?;
+
+    let selected_memory_ids: Vec<String> = result
+        .selected_memories
+        .iter()
+        .map(|s| s.memory.id.as_uuid().to_string())
+        .collect();
+    let selected_memories = result
+        .selected_memories
+        .into_iter()
+        .map(|s| SelectedContextMemoryHttpDto {
+            rrf_rank: s.rrf_rank,
+            rrf_score: s.rrf_score,
+            rerank_score: s.rerank_score,
+            relevance_score: s.breakdown.relevance_score,
+            importance_score: s.breakdown.importance_score,
+            recency_score: s.breakdown.recency_score,
+            confidence_score: s.breakdown.confidence_score,
+            priority_score: s.breakdown.priority_score,
+            tokens_used: s.tokens_used,
+            historical: s.memory.is_historical(),
+            memory: MemoryDto::from(&s.memory),
+        })
+        .collect();
+    let excluded_candidates = result
+        .excluded_candidates
+        .into_iter()
+        .map(|e| ExcludedContextCandidateHttpDto {
+            memory_id: e.memory_id.as_uuid().to_string(),
+            priority_score: e.priority_score,
+            relevance_score: e.relevance_score,
+            tokens_needed: e.tokens_needed,
+            reason: e.reason,
+        })
+        .collect();
+    let overlap_suggestions = result
+        .overlap_suggestions
+        .into_iter()
+        .map(|o| DuplicateOverlapSuggestionHttpDto {
+            memory_id: o.memory_id.as_uuid().to_string(),
+            overlaps_with_memory_id: o.overlaps_with_memory_id.as_uuid().to_string(),
+            similarity: o.similarity,
+            reason: o.reason,
+        })
+        .collect();
+    let token_count_method = match result.token_count_method {
+        TokenCountMethod::Exact => "exact",
+        TokenCountMethod::Estimated => "estimated",
+    };
+
+    Ok((
+        StatusCode::OK,
+        Json(AssembleContextHttpResponse {
+            query: result.query,
+            assembled_context: result.assembled_context,
+            selected_memories,
+            selected_memory_ids,
+            excluded_candidates,
+            overlap_suggestions,
+            token_count: result.token_count,
+            token_count_method: token_count_method.to_owned(),
+            tokenizer_name: result.tokenizer_name,
+            configured_token_budget: result.configured_token_budget,
+            reserved_system_tokens: result.reserved_system_tokens,
+            reserved_query_tokens: result.reserved_query_tokens,
+            available_memory_budget: result.available_memory_budget,
+            remaining_token_budget: result.remaining_token_budget,
+            retrieval_method: result.retrieval_method,
+            ranking_source: result.ranking_source,
+            fallback_reason: result.fallback_reason,
+            rerank_model: result.rerank_model,
+            rerank_model_revision: result.rerank_model_revision,
+            scoring_formula: result.scoring_formula,
+            latency_ms: result.latency_ms,
         }),
     ))
 }
@@ -270,6 +511,8 @@ pub async fn indexing_health(
             operational: report.operational,
             status: report.status,
             detail: report.detail,
+            context_assembly_operational: report.context_assembly_operational,
+            rrf_fallback_active: report.rrf_fallback_active,
             embeddings: EmbeddingHealthDto {
                 configured: report.embeddings.configured,
                 available: report.embeddings.available,
@@ -281,6 +524,18 @@ pub async fn indexing_health(
                 model_path: report.embeddings.model_path,
                 detail: report.embeddings.detail,
             },
+            reranker: report.reranker.map(|r| RerankHealthDto {
+                configured: r.configured,
+                available: r.available,
+                status: r.status,
+                provider: r.provider,
+                model: r.model,
+                model_revision: r.model_revision,
+                device: r.device,
+                model_path: r.model_path,
+                residency_policy: r.residency_policy,
+                detail: r.detail,
+            }),
             vector_index: VectorIndexStatusDto {
                 collection_name: report.vector_index.collection_name,
                 exists: report.vector_index.exists,

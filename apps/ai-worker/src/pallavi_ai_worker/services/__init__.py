@@ -22,11 +22,27 @@ from pallavi_ai_worker.services.extraction import (
     OpenAICompatibleExtractionProvider,
 )
 from pallavi_ai_worker.services.prompts import PromptLoader, PromptLoadError
-from pallavi_ai_worker.services.reranking import BgeRerankerService
+from pallavi_ai_worker.services.reranking import (
+    BgeRerankerService,
+    MockRerankerBackend,
+    RerankerBackend,
+    RerankerInferenceError,
+    RerankerNotConfiguredError,
+    RerankerUnavailableError,
+    RerankerValidationError,
+)
+from pallavi_ai_worker.services.residency import ModelResidencyCoordinator
 
 __all__ = [
     "BgeM3EmbeddingService",
     "BgeRerankerService",
+    "MockRerankerBackend",
+    "ModelResidencyCoordinator",
+    "RerankerBackend",
+    "RerankerInferenceError",
+    "RerankerNotConfiguredError",
+    "RerankerUnavailableError",
+    "RerankerValidationError",
     "DocumentTextExtractor",
     "EmbeddingBackend",
     "EmbeddingInferenceError",

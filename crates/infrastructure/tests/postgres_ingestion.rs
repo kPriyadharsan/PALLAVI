@@ -39,6 +39,8 @@ async fn verify_created_memory_and_claim(
         .memory_repo
         .list_page(ListMemoriesQuery {
             memory_type: Some(MemoryType::Fact),
+            lifecycle_status: None,
+            include_historical: false,
             limit: 10,
             offset: 0,
         })

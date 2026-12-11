@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use pallavi_application::{
-    CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase,
-    GetIndexingHealthUseCase, GetIngestionHealthUseCase, GetMemoryUseCase, IdempotencyStore,
+    ArchiveMemoryUseCase, AssembleContextUseCase, CheckReadinessUseCase, CreateManualMemoryUseCase,
+    CreateMemoryVersionUseCase, DeleteMemoryUseCase, GetIndexingHealthUseCase,
+    GetIngestionHealthUseCase, GetMemoryHistoryUseCase, GetMemoryUseCase, IdempotencyStore,
     IngestMemoryUseCase, ListMemoriesUseCase, ReindexMemoriesUseCase, SearchMemoriesUseCase,
 };
 use pallavi_domain::DEFAULT_MAX_DOCUMENT_BYTES;
@@ -11,19 +12,23 @@ use pallavi_domain::DEFAULT_MAX_DOCUMENT_BYTES;
 #[derive(Clone)]
 pub struct MemoryServices {
     pub create_manual: Arc<CreateManualMemoryUseCase>,
+    pub create_version: Arc<CreateMemoryVersionUseCase>,
     pub ingest: Arc<IngestMemoryUseCase>,
     pub get: Arc<GetMemoryUseCase>,
+    pub get_history: Arc<GetMemoryHistoryUseCase>,
     pub list: Arc<ListMemoriesUseCase>,
+    pub archive: Arc<ArchiveMemoryUseCase>,
     pub delete: Arc<DeleteMemoryUseCase>,
     pub ingestion_health: Arc<GetIngestionHealthUseCase>,
     pub idempotency: Option<Arc<dyn IdempotencyStore>>,
     pub max_document_bytes: usize,
 }
 
-/// Container for semantic search, reindexing, and indexing health use cases.
+/// Container for semantic search, reranking, context assembly, and indexing health use cases.
 #[derive(Clone)]
 pub struct SemanticServices {
     pub search: Arc<SearchMemoriesUseCase>,
+    pub context: Arc<AssembleContextUseCase>,
     pub reindex: Arc<ReindexMemoriesUseCase>,
     pub indexing_health: Arc<GetIndexingHealthUseCase>,
 }

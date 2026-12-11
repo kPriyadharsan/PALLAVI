@@ -5,19 +5,20 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use pallavi_domain::{
-    DomainError, MemoryCandidate, MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType,
-    NewMemoryCandidate, NewMemoryRecord, NewMemorySource, OutboxEvent, OutboxEventId, SourceKind,
-    ValidatedDocument, deduplicate_candidates, sha256_hex,
+    DomainError, MemoryCandidate, MemoryId, MemoryLifecycleStatus, MemoryRecord, MemorySource,
+    MemorySourceId, MemoryType, NewMemoryCandidate, NewMemoryRecord, NewMemorySource,
+    NewVersionInput, OutboxEvent, OutboxEventId, SourceKind, ValidatedDocument,
+    deduplicate_candidates, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::error::ApplicationError;
 use crate::ports::{
-    DependencyCheckResult, DependencyHealthState, DependencyProbe, ExtractionDocumentPayload,
-    ExtractionHealth, ExtractionProvider, ExtractionRequest, IdempotencyCompletion,
-    IdempotencyLease, ListMemoriesQuery, MemoryPage, MemoryRepository, TransactionalMemoryStore,
-    VectorCollectionSpec, VectorStore,
+    DeferredVersionIdempotency, DependencyCheckResult, DependencyHealthState, DependencyProbe,
+    ExtractionDocumentPayload, ExtractionHealth, ExtractionProvider, ExtractionRequest,
+    IdempotencyCompletion, IdempotencyLease, ListMemoriesQuery, MemoryPage, MemoryRepository,
+    TransactionalMemoryStore, VectorCollectionSpec, VectorStore,
 };
 
 const MAX_LIST_LIMIT: u32 = 100;
@@ -129,6 +130,8 @@ pub struct CreateManualMemoryInput {
     pub importance: Option<f32>,
     pub confidence: Option<f32>,
     pub metadata: Value,
+    pub valid_from: Option<DateTime<Utc>>,
+    pub valid_until: Option<DateTime<Utc>>,
 }
 
 /// Output of atomic manual memory creation including durable outbox event ID.
@@ -223,7 +226,8 @@ impl CreateManualMemoryUseCase {
             importance: input.importance.unwrap_or(0.5),
             confidence: input.confidence.unwrap_or(1.0),
             metadata: Value::Object(memory_meta),
-        })?;
+        })?
+        .with_valid_time(input.valid_from, input.valid_until)?;
 
         let event = OutboxEvent::memory_created(&memory);
         let outbox_event_id = event.id;
@@ -613,6 +617,18 @@ impl ListMemoriesUseCase {
         limit: Option<u32>,
         offset: Option<u32>,
     ) -> Result<MemoryPage, ApplicationError> {
+        self.execute_filtered(memory_type, None, false, limit, offset)
+            .await
+    }
+
+    pub async fn execute_filtered(
+        &self,
+        memory_type: Option<MemoryType>,
+        lifecycle_status: Option<MemoryLifecycleStatus>,
+        include_historical: bool,
+        limit: Option<u32>,
+        offset: Option<u32>,
+    ) -> Result<MemoryPage, ApplicationError> {
         let resolved_limit = limit.unwrap_or(DEFAULT_LIST_LIMIT);
         if resolved_limit == 0 || resolved_limit > MAX_LIST_LIMIT {
             return Err(ApplicationError::from(DomainError::Validation(format!(
@@ -623,10 +639,245 @@ impl ListMemoriesUseCase {
         self.repository
             .list_page(ListMemoriesQuery {
                 memory_type,
+                lifecycle_status,
+                include_historical,
                 limit: resolved_limit,
                 offset: offset.unwrap_or(0),
             })
             .await
+    }
+}
+
+/// Input command for creating a new version superseding an existing memory (`POST /api/v1/memories/{id}/versions`).
+#[derive(Debug, Clone)]
+pub struct CreateMemoryVersionInput {
+    pub target_memory_id: MemoryId,
+    pub memory_type: Option<MemoryType>,
+    pub content: String,
+    pub source_type: SourceKind,
+    pub source_title: Option<String>,
+    pub external_ref: Option<String>,
+    pub importance: Option<f32>,
+    pub confidence: Option<f32>,
+    pub metadata: Value,
+    pub valid_from: Option<DateTime<Utc>>,
+    pub valid_until: Option<DateTime<Utc>>,
+    pub old_valid_until: Option<DateTime<Utc>>,
+    pub supersession_reason: Option<String>,
+}
+
+/// Result returned after atomically superseding an existing memory with a new active version.
+#[derive(Debug, Clone)]
+pub struct CreateMemoryVersionResult {
+    pub source: MemorySource,
+    pub superseded_memory: MemoryRecord,
+    pub new_version: MemoryRecord,
+    pub outbox_event_ids: Vec<OutboxEventId>,
+}
+
+/// Atomically supersedes an existing active memory and writes a new version plus outbox events.
+pub struct CreateMemoryVersionUseCase {
+    store: Arc<dyn TransactionalMemoryStore>,
+}
+
+impl CreateMemoryVersionUseCase {
+    pub fn new(store: Arc<dyn TransactionalMemoryStore>) -> Self {
+        Self { store }
+    }
+
+    pub async fn execute(
+        &self,
+        input: CreateMemoryVersionInput,
+    ) -> Result<CreateMemoryVersionResult, ApplicationError> {
+        self.execute_with_idempotency(input, None, 201, |_| Ok(Value::Null))
+            .await
+    }
+
+    pub async fn execute_with_idempotency<F>(
+        &self,
+        input: CreateMemoryVersionInput,
+        lease: Option<IdempotencyLease>,
+        status_code: u16,
+        format_cached_body: F,
+    ) -> Result<CreateMemoryVersionResult, ApplicationError>
+    where
+        F: FnOnce(&CreateMemoryVersionResult) -> Result<Value, ApplicationError> + Send + 'static,
+    {
+        let recorded_at = Utc::now();
+        let trimmed = input.content.trim();
+        let content_hash = sha256_hex(trimmed.as_bytes());
+
+        let mut source_meta = Map::new();
+        source_meta.insert(
+            "source_type".to_owned(),
+            Value::String(input.source_type.as_str().to_owned()),
+        );
+        source_meta.insert(
+            "content_hash_sha256".to_owned(),
+            Value::String(content_hash.clone()),
+        );
+        source_meta.insert("ingested_at".to_owned(), json!(recorded_at));
+        source_meta.insert(
+            "ingestion_mode".to_owned(),
+            Value::String("version_update".to_owned()),
+        );
+        source_meta.insert(
+            "supersedes_memory_id".to_owned(),
+            Value::String(input.target_memory_id.as_uuid().to_string()),
+        );
+
+        let source = MemorySource::new(NewMemorySource {
+            kind: input.source_type,
+            uri: None,
+            title: input.source_title,
+            external_ref: input.external_ref,
+            metadata: Value::Object(source_meta),
+        })?;
+
+        let mut memory_meta = match input.metadata {
+            Value::Null => Map::new(),
+            Value::Object(map) => map,
+            _ => {
+                return Err(ApplicationError::from(DomainError::Validation(
+                    "metadata must be a JSON object".to_owned(),
+                )));
+            }
+        };
+        memory_meta.insert(
+            "provenance".to_owned(),
+            json!({
+                "source_type": source.kind.as_str(),
+                "source_title": source.title,
+                "external_ref": source.external_ref,
+                "content_hash_sha256": content_hash,
+                "ingestion_mode": "version_update",
+                "supersedes_memory_id": input.target_memory_id.as_uuid(),
+                "recorded_at": recorded_at,
+            }),
+        );
+
+        let version_input = NewVersionInput {
+            memory_type: input.memory_type,
+            content: input.content,
+            source: source.kind.as_str().to_owned(),
+            source_id: Some(source.id),
+            importance: input.importance,
+            confidence: input.confidence,
+            metadata: Value::Object(memory_meta),
+            valid_from: input.valid_from,
+            valid_until: input.valid_until,
+            old_valid_until: input.old_valid_until,
+            supersession_reason: input.supersession_reason,
+        };
+
+        let source_for_idempotency = source.clone();
+        let idempotency = lease.map(|lease| DeferredVersionIdempotency {
+            lease,
+            status_code,
+            format_body: Box::new(move |transition| {
+                let res = CreateMemoryVersionResult {
+                    source: source_for_idempotency,
+                    superseded_memory: transition.superseded_memory.clone(),
+                    new_version: transition.new_version.clone(),
+                    outbox_event_ids: transition.outbox_event_ids.clone(),
+                };
+                format_cached_body(&res)
+            }),
+        });
+
+        let transition = self
+            .store
+            .create_memory_version(
+                input.target_memory_id,
+                Some(&source),
+                &version_input,
+                idempotency,
+            )
+            .await?;
+
+        Ok(CreateMemoryVersionResult {
+            source,
+            superseded_memory: transition.superseded_memory,
+            new_version: transition.new_version,
+            outbox_event_ids: transition.outbox_event_ids,
+        })
+    }
+}
+
+/// Complete ordered version lineage for any memory ID in PostgreSQL.
+#[derive(Debug, Clone)]
+pub struct MemoryHistoryResult {
+    pub requested_memory_id: MemoryId,
+    pub lineage_id: MemoryId,
+    pub current_active_memory: Option<MemoryRecord>,
+    pub versions: Vec<MemoryRecord>,
+}
+
+/// Retrieves full chronological version history for a memory lineage from PostgreSQL.
+pub struct GetMemoryHistoryUseCase {
+    repository: Arc<dyn MemoryRepository>,
+}
+
+impl GetMemoryHistoryUseCase {
+    pub fn new(repository: Arc<dyn MemoryRepository>) -> Self {
+        Self { repository }
+    }
+
+    pub async fn execute(&self, id: MemoryId) -> Result<MemoryHistoryResult, ApplicationError> {
+        let versions = self.repository.find_history_by_memory_id(id).await?;
+        let first = versions.first().ok_or_else(|| {
+            ApplicationError::from(DomainError::NotFound {
+                entity: "memory",
+                id: id.to_string(),
+            })
+        })?;
+        let lineage_id = first.lineage_id;
+        let current_active_memory = versions.iter().rev().find(|v| v.is_active()).cloned();
+
+        Ok(MemoryHistoryResult {
+            requested_memory_id: id,
+            lineage_id,
+            current_active_memory,
+            versions,
+        })
+    }
+}
+
+/// Result returned after explicitly archiving a memory without deleting historical records.
+#[derive(Debug, Clone)]
+pub struct ArchiveMemoryResult {
+    pub memory: MemoryRecord,
+    pub outbox_event_id: Option<OutboxEventId>,
+    pub already_archived: bool,
+}
+
+/// Transitions an active memory to `archived` and writes a `memory.archived` outbox event atomically.
+pub struct ArchiveMemoryUseCase {
+    store: Arc<dyn TransactionalMemoryStore>,
+}
+
+impl ArchiveMemoryUseCase {
+    pub fn new(store: Arc<dyn TransactionalMemoryStore>) -> Self {
+        Self { store }
+    }
+
+    pub async fn execute(&self, id: MemoryId) -> Result<ArchiveMemoryResult, ApplicationError> {
+        let transition = self
+            .store
+            .archive_memory_with_event(id)
+            .await?
+            .ok_or_else(|| {
+                ApplicationError::from(DomainError::NotFound {
+                    entity: "memory",
+                    id: id.to_string(),
+                })
+            })?;
+
+        Ok(ArchiveMemoryResult {
+            memory: transition.archived_memory,
+            outbox_event_id: transition.outbox_event_id,
+            already_archived: transition.already_archived,
+        })
     }
 }
 
@@ -683,6 +934,7 @@ impl GetIngestionHealthUseCase {
 
 #[cfg(test)]
 mod tests {
+    use crate::ports::{HistoricalSearchQuery, MemoryArchiveTransition, MemoryVersionTransition};
     use std::collections::HashMap;
     use std::sync::{
         Mutex,
@@ -760,6 +1012,8 @@ mod tests {
             let page = self
                 .list_page(ListMemoriesQuery {
                     memory_type,
+                    lifecycle_status: None,
+                    include_historical: false,
                     limit,
                     offset,
                 })
@@ -778,6 +1032,15 @@ mod tests {
             let mut filtered: Vec<MemoryRecord> = guard
                 .values()
                 .filter(|r| query.memory_type.is_none_or(|t| r.memory_type == t))
+                .filter(|r| {
+                    if let Some(status) = query.lifecycle_status {
+                        r.lifecycle_status == status
+                    } else if query.include_historical {
+                        true
+                    } else {
+                        r.is_active()
+                    }
+                })
                 .cloned()
                 .collect();
             filtered.sort_by_key(|a| std::cmp::Reverse(a.created_at));
@@ -793,6 +1056,53 @@ mod tests {
                 limit: query.limit,
                 offset: query.offset,
             })
+        }
+
+        async fn find_history_by_memory_id(
+            &self,
+            id: MemoryId,
+        ) -> Result<Vec<MemoryRecord>, ApplicationError> {
+            let guard = self
+                .records
+                .lock()
+                .map_err(|_| ApplicationError::Persistence("lock poisoned".to_owned()))?;
+            let Some(target) = guard.get(&id) else {
+                return Ok(Vec::new());
+            };
+            let lineage_id = target.lineage_id;
+            let mut versions: Vec<MemoryRecord> = guard
+                .values()
+                .filter(|r| r.lineage_id == lineage_id)
+                .cloned()
+                .collect();
+            versions.sort_by_key(|v| (v.version, v.recorded_at));
+            Ok(versions)
+        }
+
+        async fn search_historical(
+            &self,
+            query: &HistoricalSearchQuery,
+        ) -> Result<Vec<MemoryRecord>, ApplicationError> {
+            let guard = self
+                .records
+                .lock()
+                .map_err(|_| ApplicationError::Persistence("lock poisoned".to_owned()))?;
+            let q_lower = query.query.to_ascii_lowercase();
+            let mut items: Vec<MemoryRecord> = guard
+                .values()
+                .filter(|r| query.memory_type.is_none_or(|t| r.memory_type == t))
+                .filter(|r| query.source.as_deref().is_none_or(|s| r.source == s))
+                .filter(|r| query.as_of.is_none_or(|at| r.is_valid_at(at)))
+                .filter(|r| {
+                    q_lower
+                        .split_whitespace()
+                        .any(|tok| r.content.as_str().to_ascii_lowercase().contains(tok))
+                })
+                .cloned()
+                .collect();
+            items.sort_by_key(|r| std::cmp::Reverse(r.recorded_at));
+            items.truncate(query.limit as usize);
+            Ok(items)
         }
 
         async fn delete(&self, id: MemoryId) -> Result<bool, ApplicationError> {
@@ -864,6 +1174,104 @@ mod tests {
                 .map_err(|_| ApplicationError::Persistence("lock".to_owned()))?;
             box_events.extend(events.iter().cloned());
             Ok(())
+        }
+
+        async fn create_memory_version(
+            &self,
+            target_memory_id: MemoryId,
+            new_source: Option<&MemorySource>,
+            version_input: &NewVersionInput,
+            _idempotency: Option<DeferredVersionIdempotency>,
+        ) -> Result<MemoryVersionTransition, ApplicationError> {
+            if self.fail_transactions.load(Ordering::SeqCst) {
+                return Err(ApplicationError::Persistence(
+                    "simulated tx rollback".to_owned(),
+                ));
+            }
+            let mut recs = self
+                .records
+                .lock()
+                .map_err(|_| ApplicationError::Persistence("lock".to_owned()))?;
+            let mut old = recs.get(&target_memory_id).cloned().ok_or_else(|| {
+                ApplicationError::from(DomainError::NotFound {
+                    entity: "memory",
+                    id: target_memory_id.to_string(),
+                })
+            })?;
+            if !old.is_active() {
+                return Err(ApplicationError::from(DomainError::Conflict(format!(
+                    "memory {} is already '{}'",
+                    old.id,
+                    old.lifecycle_status.as_str()
+                ))));
+            }
+            let new_ver = old.supersede_with_new_version(version_input.clone())?;
+            if let Some(src) = new_source {
+                self.sources
+                    .lock()
+                    .map_err(|_| ApplicationError::Persistence("lock".to_owned()))?
+                    .insert(src.id, src.clone());
+            }
+            let sup_ev = OutboxEvent::memory_superseded(
+                old.id,
+                old.source_id,
+                new_ver.id,
+                old.supersession_reason.as_deref(),
+            );
+            let cr_ev = OutboxEvent::memory_created(&new_ver);
+            recs.insert(old.id, old.clone());
+            recs.insert(new_ver.id, new_ver.clone());
+            self.outbox
+                .lock()
+                .map_err(|_| ApplicationError::Persistence("lock".to_owned()))?
+                .extend([sup_ev.clone(), cr_ev.clone()]);
+            Ok(MemoryVersionTransition {
+                superseded_memory: old,
+                new_version: new_ver,
+                outbox_event_ids: vec![sup_ev.id, cr_ev.id],
+            })
+        }
+
+        async fn archive_memory_with_event(
+            &self,
+            memory_id: MemoryId,
+        ) -> Result<Option<MemoryArchiveTransition>, ApplicationError> {
+            if self.fail_transactions.load(Ordering::SeqCst) {
+                return Err(ApplicationError::Persistence(
+                    "simulated tx rollback".to_owned(),
+                ));
+            }
+            let mut recs = self
+                .records
+                .lock()
+                .map_err(|_| ApplicationError::Persistence("lock".to_owned()))?;
+            let Some(mut rec) = recs.get(&memory_id).cloned() else {
+                return Ok(None);
+            };
+            if rec.lifecycle_status == MemoryLifecycleStatus::Archived {
+                return Ok(Some(MemoryArchiveTransition {
+                    archived_memory: rec,
+                    outbox_event_id: None,
+                    already_archived: true,
+                }));
+            }
+            if rec.lifecycle_status == MemoryLifecycleStatus::Superseded {
+                return Err(ApplicationError::from(DomainError::Conflict(
+                    "cannot archive an already superseded memory".to_owned(),
+                )));
+            }
+            rec.archive()?;
+            let ev = OutboxEvent::memory_archived(rec.id, rec.source_id);
+            recs.insert(rec.id, rec.clone());
+            self.outbox
+                .lock()
+                .map_err(|_| ApplicationError::Persistence("lock".to_owned()))?
+                .push(ev.clone());
+            Ok(Some(MemoryArchiveTransition {
+                archived_memory: rec,
+                outbox_event_id: Some(ev.id),
+                already_archived: false,
+            }))
         }
 
         async fn delete_memory_with_event(
@@ -1229,6 +1637,8 @@ mod tests {
                 importance: Some(0.95),
                 confidence: Some(1.0),
                 metadata: json!({"tags": ["architecture"]}),
+                valid_from: None,
+                valid_until: None,
             })
             .await
             .unwrap();
@@ -1279,5 +1689,86 @@ mod tests {
             err,
             ApplicationError::Domain(DomainError::Validation(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn versioning_and_archiving_emit_lifecycle_outbox_events() {
+        let store = Arc::new(InMemoryStore::default());
+        let creator = CreateManualMemoryUseCase::new(store.clone());
+        let versioner = CreateMemoryVersionUseCase::new(store.clone());
+        let history = GetMemoryHistoryUseCase::new(store.clone());
+        let archiver = ArchiveMemoryUseCase::new(store.clone());
+
+        let created = creator
+            .execute(CreateManualMemoryInput {
+                memory_type: MemoryType::Preference,
+                content: "I prefer Python for backend development.".to_owned(),
+                source_type: SourceKind::Manual,
+                source_title: Some("Initial preference".to_owned()),
+                external_ref: None,
+                importance: Some(0.8),
+                confidence: Some(0.9),
+                metadata: json!({}),
+                valid_from: None,
+                valid_until: None,
+            })
+            .await
+            .unwrap();
+
+        let v2_res = versioner
+            .execute(CreateMemoryVersionInput {
+                target_memory_id: created.memory.id,
+                memory_type: None,
+                content: "I now prefer Rust for backend development.".to_owned(),
+                source_type: SourceKind::Manual,
+                source_title: Some("Updated preference".to_owned()),
+                external_ref: None,
+                importance: Some(0.95),
+                confidence: Some(1.0),
+                metadata: json!({"tags": ["rust"]}),
+                valid_from: None,
+                valid_until: None,
+                old_valid_until: None,
+                supersession_reason: Some("Shifted to Rust".to_owned()),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            v2_res.superseded_memory.lifecycle_status,
+            MemoryLifecycleStatus::Superseded
+        );
+        assert_eq!(v2_res.new_version.version, 2);
+        assert_eq!(
+            v2_res.new_version.supersedes_memory_id,
+            Some(created.memory.id)
+        );
+        assert_eq!(v2_res.outbox_event_ids.len(), 2);
+
+        let hist = history.execute(created.memory.id).await.unwrap();
+        assert_eq!(hist.versions.len(), 2);
+        assert_eq!(
+            hist.current_active_memory.as_ref().map(|m| m.id),
+            Some(v2_res.new_version.id)
+        );
+
+        let archive_res = archiver.execute(v2_res.new_version.id).await.unwrap();
+        assert_eq!(
+            archive_res.memory.lifecycle_status,
+            MemoryLifecycleStatus::Archived
+        );
+        assert!(!archive_res.already_archived);
+
+        let list_active = ListMemoriesUseCase::new(store.clone())
+            .execute(None, Some(20), Some(0))
+            .await
+            .unwrap();
+        assert_eq!(list_active.total, 0);
+
+        let list_all = ListMemoriesUseCase::new(store)
+            .execute_filtered(None, None, true, Some(20), Some(0))
+            .await
+            .unwrap();
+        assert_eq!(list_all.total, 2);
     }
 }

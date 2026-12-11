@@ -180,6 +180,26 @@ pub struct IndexingConfig {
     pub embedding_batch_size: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct RerankConfig {
+    pub enabled: bool,
+    pub candidate_limit: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextConfig {
+    pub default_max_memories: u32,
+    pub default_token_budget: usize,
+    pub reserved_system_tokens: usize,
+    pub reserved_query_tokens: usize,
+    pub target_tokenizer: Option<String>,
+    pub recency_half_life_days: f64,
+    pub weight_relevance: f64,
+    pub weight_importance: f64,
+    pub weight_recency: f64,
+    pub weight_confidence: f64,
+}
+
 /// Validated runtime configuration loaded from `.env` and process environment variables.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -192,6 +212,8 @@ pub struct AppConfig {
     pub ai_worker: AiWorkerConfig,
     pub ingestion: IngestionConfig,
     pub indexing: IndexingConfig,
+    pub rerank: RerankConfig,
+    pub context: ContextConfig,
 }
 
 impl AppConfig {
@@ -291,6 +313,8 @@ impl AppConfig {
         let ai_worker = parse_ai_worker_config(&lookup)?;
         let ingestion = parse_ingestion_config(&lookup)?;
         let indexing = parse_indexing_config(&lookup)?;
+        let rerank = parse_rerank_config(&lookup)?;
+        let context = parse_context_config(&lookup)?;
 
         if matches!(environment, Environment::Staging | Environment::Production)
             && ai_worker.internal_token.is_none()
@@ -308,6 +332,8 @@ impl AppConfig {
             ai_worker,
             ingestion,
             indexing,
+            rerank,
+            context,
         })
     }
 }
@@ -799,6 +825,135 @@ where
         outbox_lease_duration: Duration::from_secs(lease_secs),
         rrf_k,
         embedding_batch_size,
+    })
+}
+
+fn parse_f64_or_default<F>(lookup: &F, key: &'static str, default: f64) -> Result<f64, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match optional_non_empty(lookup, key) {
+        None => Ok(default),
+        Some(raw) => {
+            let parsed = raw
+                .parse::<f64>()
+                .map_err(|err| ConfigError::InvalidValue {
+                    key,
+                    reason: format!("expected finite float: {err}"),
+                })?;
+            if !parsed.is_finite() {
+                return Err(ConfigError::InvalidValue {
+                    key,
+                    reason: "value must be finite".to_owned(),
+                });
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+fn parse_rerank_config<F>(lookup: &F) -> Result<RerankConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let enabled = parse_bool_or_default(lookup, "PALLAVI_RERANKER_ENABLED", true)?;
+    let candidate_limit = parse_u32_or_default(lookup, "PALLAVI_RERANKER_CANDIDATE_LIMIT", 25)?;
+    if candidate_limit == 0 || candidate_limit > 100 {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_RERANKER_CANDIDATE_LIMIT",
+            reason: "must be between 1 and 100".to_owned(),
+        });
+    }
+    Ok(RerankConfig {
+        enabled,
+        candidate_limit,
+    })
+}
+
+fn parse_context_config<F>(lookup: &F) -> Result<ContextConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let default_max_memories =
+        parse_u32_or_default(lookup, "PALLAVI_CONTEXT_DEFAULT_MAX_MEMORIES", 10)?;
+    if default_max_memories == 0 || default_max_memories > 100 {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_CONTEXT_DEFAULT_MAX_MEMORIES",
+            reason: "must be between 1 and 100".to_owned(),
+        });
+    }
+
+    let default_token_budget = usize::try_from(parse_positive_u64_or_default(
+        lookup,
+        "PALLAVI_CONTEXT_DEFAULT_TOKEN_BUDGET",
+        2500,
+    )?)
+    .map_err(|_| ConfigError::InvalidValue {
+        key: "PALLAVI_CONTEXT_DEFAULT_TOKEN_BUDGET",
+        reason: "exceeds platform usize limit".to_owned(),
+    })?;
+
+    let reserved_system_tokens = usize::try_from(parse_u32_or_default(
+        lookup,
+        "PALLAVI_CONTEXT_RESERVED_SYSTEM_TOKENS",
+        300,
+    )?)
+    .unwrap_or(300);
+    let reserved_query_tokens = usize::try_from(parse_u32_or_default(
+        lookup,
+        "PALLAVI_CONTEXT_RESERVED_QUERY_TOKENS",
+        200,
+    )?)
+    .unwrap_or(200);
+    let target_tokenizer = optional_non_empty(lookup, "PALLAVI_CONTEXT_TARGET_TOKENIZER");
+
+    let recency_half_life_days =
+        parse_f64_or_default(lookup, "PALLAVI_CONTEXT_RECENCY_HALF_LIFE_DAYS", 30.0)?;
+    if recency_half_life_days <= 0.0 {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_CONTEXT_RECENCY_HALF_LIFE_DAYS",
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+
+    let weight_relevance = parse_f64_or_default(lookup, "PALLAVI_CONTEXT_WEIGHT_RELEVANCE", 0.65)?;
+    let weight_importance =
+        parse_f64_or_default(lookup, "PALLAVI_CONTEXT_WEIGHT_IMPORTANCE", 0.15)?;
+    let weight_recency = parse_f64_or_default(lookup, "PALLAVI_CONTEXT_WEIGHT_RECENCY", 0.10)?;
+    let weight_confidence =
+        parse_f64_or_default(lookup, "PALLAVI_CONTEXT_WEIGHT_CONFIDENCE", 0.10)?;
+
+    for (key, val) in [
+        ("PALLAVI_CONTEXT_WEIGHT_RELEVANCE", weight_relevance),
+        ("PALLAVI_CONTEXT_WEIGHT_IMPORTANCE", weight_importance),
+        ("PALLAVI_CONTEXT_WEIGHT_RECENCY", weight_recency),
+        ("PALLAVI_CONTEXT_WEIGHT_CONFIDENCE", weight_confidence),
+    ] {
+        if val < 0.0 || val > 1.0 {
+            return Err(ConfigError::InvalidValue {
+                key,
+                reason: "must be in [0.0, 1.0]".to_owned(),
+            });
+        }
+    }
+    if weight_relevance <= 0.0 {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_CONTEXT_WEIGHT_RELEVANCE",
+            reason: "relevance weight must remain positive".to_owned(),
+        });
+    }
+
+    Ok(ContextConfig {
+        default_max_memories,
+        default_token_budget,
+        reserved_system_tokens,
+        reserved_query_tokens,
+        target_tokenizer,
+        recency_half_life_days,
+        weight_relevance,
+        weight_importance,
+        weight_recency,
+        weight_confidence,
     })
 }
 

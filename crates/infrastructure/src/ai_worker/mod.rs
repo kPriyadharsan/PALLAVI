@@ -3,7 +3,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use pallavi_application::{
     ApplicationError, EmbeddingBatchResult, EmbeddingHealth, EmbeddingInput, EmbeddingProvider,
-    ExtractionHealth, ExtractionProvider, ExtractionRequest, ExtractionResponse,
+    ExtractionHealth, ExtractionProvider, ExtractionRequest, ExtractionResponse, RerankCandidate,
+    RerankHealth, RerankOutput, RerankProvider, RerankResult,
 };
 use pallavi_domain::DomainError;
 use reqwest::{Client, StatusCode};
@@ -25,6 +26,13 @@ struct EmbedBatchPayload {
     inputs: Vec<EmbeddingInput>,
     return_dense: bool,
     return_sparse: bool,
+}
+
+#[derive(Serialize)]
+struct RerankHttpPayload<'a> {
+    query: &'a str,
+    candidates: Vec<RerankCandidate>,
+    top_n: usize,
 }
 
 #[derive(Deserialize)]
@@ -445,6 +453,154 @@ impl EmbeddingProvider for HttpAiWorkerClient {
                     dimension: 1024,
                     model_path: None,
                     detail: "AI worker unreachable; embedding status unverified".to_owned(),
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl RerankProvider for HttpAiWorkerClient {
+    async fn rerank(
+        &self,
+        query: &str,
+        candidates: Vec<RerankCandidate>,
+        top_n: usize,
+    ) -> Result<Vec<RerankResult>, ApplicationError> {
+        let output = self.rerank_with_metadata(query, candidates, top_n).await?;
+        Ok(output.results)
+    }
+
+    async fn rerank_with_metadata(
+        &self,
+        query: &str,
+        candidates: Vec<RerankCandidate>,
+        top_n: usize,
+    ) -> Result<RerankOutput, ApplicationError> {
+        let url = format!("{}/api/v1/rerank", self.base_url);
+        let mut req = self.http.post(&url).json(&RerankHttpPayload {
+            query,
+            candidates,
+            top_n: top_n.max(1),
+        });
+        if let Some(token) = &self.internal_token {
+            req = req.header("x-internal-service-token", token);
+        }
+
+        let response = req.send().await.map_err(|err| {
+            tracing::warn!(error = %err, "AI worker rerank request failed");
+            ApplicationError::ExternalService("AI worker rerank request failed".to_owned())
+        })?;
+
+        let status = response.status();
+        if status.is_success() {
+            return response.json::<RerankOutput>().await.map_err(|err| {
+                tracing::warn!(error = %err, "failed parsing AI worker rerank response");
+                ApplicationError::ExternalService(
+                    "invalid AI worker rerank response payload".to_owned(),
+                )
+            });
+        }
+
+        let detail = response
+            .json::<WorkerErrorEnvelope>()
+            .await
+            .ok()
+            .and_then(|env| env.error)
+            .and_then(|d| d.message)
+            .unwrap_or_else(|| format!("AI worker rerank endpoint returned HTTP {status}"));
+        Err(ApplicationError::ExternalService(detail))
+    }
+
+    async fn health(&self) -> RerankHealth {
+        if let Some(err_health) = self.check_worker_readiness().await {
+            return RerankHealth {
+                configured: false,
+                available: false,
+                status: err_health.status,
+                provider: None,
+                model: "BAAI/bge-reranker-v2-m3".to_owned(),
+                model_revision: None,
+                device: "unknown".to_owned(),
+                model_path: None,
+                residency_policy: "single".to_owned(),
+                detail: "AI worker unreachable; reranker status unverified".to_owned(),
+            };
+        }
+
+        let url = format!("{}/api/v1/reranker/health", self.base_url);
+        let mut req = self.http.get(&url).timeout(Duration::from_secs(5));
+        if let Some(token) = &self.internal_token {
+            req = req.header("x-internal-service-token", token);
+        }
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<RerankHealth>()
+                .await
+                .unwrap_or_else(|_| RerankHealth {
+                    configured: false,
+                    available: false,
+                    status: "worker_error".to_owned(),
+                    provider: None,
+                    model: "BAAI/bge-reranker-v2-m3".to_owned(),
+                    model_revision: None,
+                    device: "unknown".to_owned(),
+                    model_path: None,
+                    residency_policy: "single".to_owned(),
+                    detail: "AI worker returned invalid reranker health payload".to_owned(),
+                }),
+            Ok(resp)
+                if matches!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) =>
+            {
+                RerankHealth {
+                    configured: false,
+                    available: false,
+                    status: "worker_auth_failed".to_owned(),
+                    provider: None,
+                    model: "BAAI/bge-reranker-v2-m3".to_owned(),
+                    model_revision: None,
+                    device: "unknown".to_owned(),
+                    model_path: None,
+                    residency_policy: "single".to_owned(),
+                    detail: format!(
+                        "AI worker internal authentication failed (HTTP {})",
+                        resp.status()
+                    ),
+                }
+            }
+            Ok(resp) => RerankHealth {
+                configured: false,
+                available: false,
+                status: "worker_error".to_owned(),
+                provider: None,
+                model: "BAAI/bge-reranker-v2-m3".to_owned(),
+                model_revision: None,
+                device: "unknown".to_owned(),
+                model_path: None,
+                residency_policy: "single".to_owned(),
+                detail: format!("AI worker reranker health returned HTTP {}", resp.status()),
+            },
+            Err(err) => {
+                let status = if err.is_timeout() && !err.is_connect() {
+                    "worker_timeout"
+                } else {
+                    "worker_unreachable"
+                };
+                RerankHealth {
+                    configured: false,
+                    available: false,
+                    status: status.to_owned(),
+                    provider: None,
+                    model: "BAAI/bge-reranker-v2-m3".to_owned(),
+                    model_revision: None,
+                    device: "unknown".to_owned(),
+                    model_path: None,
+                    residency_policy: "single".to_owned(),
+                    detail: "AI worker unreachable; reranker status unverified".to_owned(),
                 }
             }
         }

@@ -2,10 +2,11 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use pallavi_application::{
-    CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase, DependencyProbe,
+    ArchiveMemoryUseCase, AssembleContextUseCase, CheckReadinessUseCase, ContextAssemblyPolicy,
+    CreateManualMemoryUseCase, CreateMemoryVersionUseCase, DeleteMemoryUseCase, DependencyProbe,
     EnsureVectorCollectionUseCase, GetIndexingHealthUseCase, GetIngestionHealthUseCase,
-    GetMemoryUseCase, IngestMemoryUseCase, ListMemoriesUseCase, ProcessOutboxBatchUseCase,
-    ReindexMemoriesUseCase, SearchMemoriesUseCase,
+    GetMemoryHistoryUseCase, GetMemoryUseCase, IngestMemoryUseCase, ListMemoriesUseCase,
+    ProcessOutboxBatchUseCase, ReindexMemoriesUseCase, SearchMemoriesUseCase, build_token_counter,
 };
 use pallavi_infrastructure::{
     AppConfig, HttpAiWorkerClient, PgHealthProbe, PgIdempotencyStore, PgMemoryRepository,
@@ -133,13 +134,16 @@ fn build_app_state(
 
     let memory_services = MemoryServices {
         create_manual: Arc::new(CreateManualMemoryUseCase::new(transactional_store.clone())),
+        create_version: Arc::new(CreateMemoryVersionUseCase::new(transactional_store.clone())),
         ingest: Arc::new(IngestMemoryUseCase::new(
             ai_worker.clone(),
             transactional_store.clone(),
             config.ingestion.max_document_bytes,
         )),
         get: Arc::new(GetMemoryUseCase::new(memory_repo.clone())),
+        get_history: Arc::new(GetMemoryHistoryUseCase::new(memory_repo.clone())),
         list: Arc::new(ListMemoriesUseCase::new(memory_repo.clone())),
+        archive: Arc::new(ArchiveMemoryUseCase::new(transactional_store.clone())),
         delete: Arc::new(DeleteMemoryUseCase::new(
             memory_repo.clone(),
             transactional_store,
@@ -149,12 +153,39 @@ fn build_app_state(
         max_document_bytes: config.ingestion.max_document_bytes,
     };
 
-    let semantic_services = SemanticServices {
-        search: Arc::new(SearchMemoriesUseCase::new(
+    let search_use_case = Arc::new(
+        SearchMemoriesUseCase::new(
             ai_worker.clone(),
             qdrant_store.clone(),
             memory_repo.clone(),
             config.qdrant.collection_spec.clone(),
+            config.indexing.rrf_k,
+        )
+        .with_reranker(
+            ai_worker.clone(),
+            config.rerank.enabled,
+            config.rerank.candidate_limit,
+        ),
+    );
+    let token_counter = build_token_counter(config.context.target_tokenizer.as_deref());
+    let context_policy = ContextAssemblyPolicy {
+        default_max_memories: config.context.default_max_memories,
+        default_token_budget: config.context.default_token_budget,
+        reserved_system_tokens: config.context.reserved_system_tokens,
+        reserved_query_tokens: config.context.reserved_query_tokens,
+        recency_half_life_days: config.context.recency_half_life_days,
+        weight_relevance: config.context.weight_relevance,
+        weight_importance: config.context.weight_importance,
+        weight_recency: config.context.weight_recency,
+        weight_confidence: config.context.weight_confidence,
+    };
+
+    let semantic_services = SemanticServices {
+        search: search_use_case.clone(),
+        context: Arc::new(AssembleContextUseCase::new(
+            search_use_case,
+            token_counter,
+            context_policy,
             config.indexing.rrf_k,
         )),
         reindex: Arc::new(
@@ -168,12 +199,15 @@ fn build_app_state(
             )
             .with_embedding_batch_size(config.indexing.embedding_batch_size),
         ),
-        indexing_health: Arc::new(GetIndexingHealthUseCase::new(
-            ai_worker,
-            qdrant_store.clone(),
-            outbox_repo,
-            config.qdrant.collection_spec.collection_name.clone(),
-        )),
+        indexing_health: Arc::new(
+            GetIndexingHealthUseCase::new(
+                ai_worker.clone(),
+                qdrant_store.clone(),
+                outbox_repo,
+                config.qdrant.collection_spec.collection_name.clone(),
+            )
+            .with_reranker(ai_worker),
+        ),
     };
 
     let probes: Vec<Arc<dyn DependencyProbe>> = vec![

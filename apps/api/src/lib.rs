@@ -39,11 +39,18 @@ pub fn build_router(
         )
         .route("/memories/ingest", post(memories::ingest_memories))
         .route("/memories/search", post(semantic::search_memories))
+        .route("/memories/context", post(semantic::assemble_context))
         .route("/memories/reindex", post(semantic::reindex_memories))
         .route(
             "/memories/{id}",
             get(memories::get_memory).delete(memories::delete_memory),
         )
+        .route(
+            "/memories/{id}/versions",
+            post(memories::create_memory_version),
+        )
+        .route("/memories/{id}/history", get(memories::get_memory_history))
+        .route("/memories/{id}/archive", post(memories::archive_memory))
         .layer(DefaultBodyLimit::max(max_body_bytes));
 
     let router = Router::new()

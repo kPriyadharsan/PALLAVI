@@ -10,8 +10,8 @@ use serde_json::Value;
 use crate::error::ApplicationError;
 use crate::ports::{
     EmbeddingHealth, EmbeddingInput, EmbeddingProvider, ListMemoriesQuery, MemoryRepository,
-    OutboxRepository, OutboxStats, VectorCollectionSpec, VectorCollectionStatus, VectorStore,
-    VectorUpsertPoint,
+    OutboxRepository, OutboxStats, RerankHealth, RerankProvider, VectorCollectionSpec,
+    VectorCollectionStatus, VectorStore, VectorUpsertPoint,
 };
 use crate::retrieval::validate_query_embedding;
 
@@ -45,13 +45,17 @@ pub struct ReindexReport {
     pub requeued_outbox_events: u64,
 }
 
-/// Combined health snapshot for embeddings, Qdrant index, and outbox processing.
+/// Combined health snapshot for embeddings, optional reranker, Qdrant index, and outbox processing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct IndexingHealthReport {
     pub operational: bool,
     pub status: String,
     pub detail: String,
+    pub context_assembly_operational: bool,
+    pub rrf_fallback_active: bool,
     pub embeddings: EmbeddingHealth,
+    pub reranker: Option<RerankHealth>,
     pub vector_index: VectorCollectionStatus,
     pub outbox: OutboxStats,
     pub outbox_degraded: bool,
@@ -91,6 +95,34 @@ pub fn build_memory_vector_point(
         if !tags.is_empty() {
             payload.insert("tags".to_owned(), Value::Array(tags));
         }
+    }
+    payload.insert(
+        "lifecycle_status".to_owned(),
+        Value::String(memory.lifecycle_status.as_str().to_owned()),
+    );
+    payload.insert(
+        "lineage_id".to_owned(),
+        Value::String(memory.lineage_id.as_uuid().to_string()),
+    );
+    payload.insert(
+        "version".to_owned(),
+        Value::Number(serde_json::Number::from(memory.version)),
+    );
+    payload.insert(
+        "recorded_at".to_owned(),
+        Value::String(memory.recorded_at.to_rfc3339()),
+    );
+    if let Some(valid_from) = memory.valid_from {
+        payload.insert(
+            "valid_from".to_owned(),
+            Value::String(valid_from.to_rfc3339()),
+        );
+    }
+    if let Some(valid_until) = memory.valid_until {
+        payload.insert(
+            "valid_until".to_owned(),
+            Value::String(valid_until.to_rfc3339()),
+        );
     }
     payload.insert(
         "created_at".to_owned(),
@@ -220,6 +252,19 @@ impl ProcessOutboxBatchUseCase {
                     // Delayed creation event for an already-deleted memory: do not resurrect in Qdrant.
                     return Ok(EventOutcome::SkippedDeleted);
                 };
+                if !memory.is_active() {
+                    // Delayed creation event for an already-superseded/archived version: ensure Qdrant has no active point.
+                    let status = self
+                        .vector_store
+                        .collection_status(&self.collection_spec.collection_name)
+                        .await?;
+                    if status.exists {
+                        self.vector_store
+                            .delete_by_memory_id(&self.collection_spec.collection_name, memory_id)
+                            .await?;
+                    }
+                    return Ok(EventOutcome::SkippedDeleted);
+                }
 
                 self.vector_store
                     .ensure_collection(&self.collection_spec)
@@ -248,7 +293,9 @@ impl ProcessOutboxBatchUseCase {
                     .await?;
                 Ok(EventOutcome::Indexed)
             }
-            OutboxEventType::MemoryDeleted => {
+            OutboxEventType::MemorySuperseded
+            | OutboxEventType::MemoryArchived
+            | OutboxEventType::MemoryDeleted => {
                 let status = self
                     .vector_store
                     .collection_status(&self.collection_spec.collection_name)
@@ -352,6 +399,8 @@ impl ReindexMemoriesUseCase {
                 .memory_repo
                 .list_page(ListMemoriesQuery {
                     memory_type: None,
+                    lifecycle_status: Some(pallavi_domain::MemoryLifecycleStatus::Active),
+                    include_historical: false,
                     limit: self.batch_size,
                     offset,
                 })
@@ -420,9 +469,10 @@ impl ReindexMemoriesUseCase {
     }
 }
 
-/// Aggregates honest embedding, Qdrant collection, and outbox processing health.
+/// Aggregates honest embedding, optional reranker, Qdrant collection, and outbox processing health.
 pub struct GetIndexingHealthUseCase {
     embeddings: Arc<dyn EmbeddingProvider>,
+    reranker: Option<Arc<dyn RerankProvider>>,
     vector_store: Arc<dyn VectorStore>,
     outbox_repo: Arc<dyn OutboxRepository>,
     collection_name: String,
@@ -437,14 +487,27 @@ impl GetIndexingHealthUseCase {
     ) -> Self {
         Self {
             embeddings,
+            reranker: None,
             vector_store,
             outbox_repo,
             collection_name: collection_name.into(),
         }
     }
 
+    /// Attaches optional reranker health probe without coupling embedding availability to reranker status.
+    #[must_use]
+    pub fn with_reranker(mut self, reranker: Arc<dyn RerankProvider>) -> Self {
+        self.reranker = Some(reranker);
+        self
+    }
+
     pub async fn execute(&self) -> IndexingHealthReport {
         let embeddings = self.embeddings.health().await;
+        let reranker = match &self.reranker {
+            Some(probe) => Some(probe.health().await),
+            None => None,
+        };
+        let rrf_fallback_active = reranker.as_ref().is_none_or(|r| !r.available);
         let vector_index = match self
             .vector_store
             .collection_status(&self.collection_name)
@@ -462,6 +525,7 @@ impl GetIndexingHealthUseCase {
         let outbox_degraded = outbox.failed > 0 || outbox.dead_letter > 0;
 
         let qdrant_ok = !vector_index.detail.starts_with("unavailable:");
+        let context_assembly_operational = embeddings.available && qdrant_ok;
         let (operational, status, detail) = if !embeddings.available {
             (false, embeddings.status.clone(), embeddings.detail.clone())
         } else if !qdrant_ok {
@@ -494,7 +558,10 @@ impl GetIndexingHealthUseCase {
             operational,
             status,
             detail,
+            context_assembly_operational,
+            rrf_fallback_active,
             embeddings,
+            reranker,
             vector_index,
             outbox,
             outbox_degraded,

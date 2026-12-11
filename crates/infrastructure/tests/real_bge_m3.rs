@@ -101,6 +101,9 @@ async fn real_bge_m3_semantic_search_end_to_end() {
                 memory_type: None,
                 source: None,
                 tags: vec![],
+                enable_reranking: None,
+                include_historical: false,
+                as_of: None,
             })
             .await
             .unwrap();

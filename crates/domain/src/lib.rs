@@ -20,8 +20,8 @@ pub use document::{
 };
 pub use error::DomainError;
 pub use memory::{
-    ConfidenceScore, ImportanceScore, MemoryContent, MemoryId, MemoryRecord, MemoryType,
-    NewMemoryRecord,
+    ConfidenceScore, ImportanceScore, MemoryContent, MemoryId, MemoryLifecycleStatus, MemoryRecord,
+    MemoryType, NewMemoryRecord, NewVersionInput,
 };
 pub use outbox::{OutboxAggregateType, OutboxEvent, OutboxEventId, OutboxEventType, OutboxStatus};
 pub use source::{MemorySource, MemorySourceId, NewMemorySource, SourceKind};

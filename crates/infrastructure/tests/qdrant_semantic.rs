@@ -169,6 +169,9 @@ async fn outbox_indexes_searches_deduplicates_reindexes_and_deletes_across_postg
                 memory_type: Some(MemoryType::Fact),
                 source: Some("manual".to_owned()),
                 tags: vec!["qdrant".to_owned()],
+                enable_reranking: None,
+                include_historical: false,
+                as_of: None,
             })
             .await
             .unwrap();
@@ -181,6 +184,9 @@ async fn outbox_indexes_searches_deduplicates_reindexes_and_deletes_across_postg
                 memory_type: None,
                 source: None,
                 tags: vec![],
+                enable_reranking: None,
+                include_historical: false,
+                as_of: None,
             })
             .await
             .unwrap();
@@ -256,6 +262,9 @@ async fn delete_and_verify_excluded(
             memory_type: None,
             source: None,
             tags: vec![],
+            enable_reranking: None,
+            include_historical: false,
+            as_of: None,
         })
         .await
         .unwrap();

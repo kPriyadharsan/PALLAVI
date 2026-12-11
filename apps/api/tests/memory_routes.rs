@@ -10,16 +10,19 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use pallavi_api::build_router;
 use pallavi_api::state::{AppState, MemoryServices};
 use pallavi_application::{
-    ApplicationError, CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase,
+    ApplicationError, ArchiveMemoryUseCase, CheckReadinessUseCase, CreateManualMemoryUseCase,
+    CreateMemoryVersionUseCase, DeferredVersionIdempotency, DeleteMemoryUseCase,
     DependencyCheckResult, DependencyHealthState, DependencyProbe, ExtractionCandidateDto,
     ExtractionHealth, ExtractionProvider, ExtractionRequest, ExtractionResponse,
-    GetIngestionHealthUseCase, GetMemoryUseCase, IdempotencyBeginOutcome, IdempotencyCompletion,
-    IdempotencyLease, IdempotencyStore, IngestMemoryUseCase, ListMemoriesQuery,
-    ListMemoriesUseCase, MemoryPage, MemoryRepository, TransactionalMemoryStore,
+    GetIngestionHealthUseCase, GetMemoryHistoryUseCase, GetMemoryUseCase, IdempotencyBeginOutcome,
+    IdempotencyCompletion, IdempotencyLease, IdempotencyStore, IngestMemoryUseCase,
+    ListMemoriesQuery, ListMemoriesUseCase, MemoryArchiveTransition, MemoryPage, MemoryRepository,
+    MemoryVersionTransition, TransactionalMemoryStore,
 };
 use pallavi_domain::{
-    DEFAULT_MAX_DOCUMENT_BYTES, MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType,
-    NewMemoryRecord, OutboxEvent, OutboxEventType,
+    DEFAULT_MAX_DOCUMENT_BYTES, DomainError, MemoryId, MemoryLifecycleStatus, MemoryRecord,
+    MemorySource, MemorySourceId, MemoryType, NewMemoryRecord, NewVersionInput, OutboxEvent,
+    OutboxEventType,
 };
 use pallavi_infrastructure::CorsConfig;
 use serde_json::{Value, json};
@@ -273,6 +276,8 @@ impl MemoryRepository for InMemoryMemoryStore {
         Ok(self
             .list_page(ListMemoriesQuery {
                 memory_type,
+                lifecycle_status: None,
+                include_historical: false,
                 limit,
                 offset,
             })
@@ -285,6 +290,15 @@ impl MemoryRepository for InMemoryMemoryStore {
         let mut items: Vec<MemoryRecord> = guard
             .values()
             .filter(|m| query.memory_type.is_none_or(|t| m.memory_type == t))
+            .filter(|m| {
+                if let Some(status) = query.lifecycle_status {
+                    m.lifecycle_status == status
+                } else if query.include_historical {
+                    true
+                } else {
+                    m.is_active()
+                }
+            })
             .cloned()
             .collect();
         items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
@@ -300,6 +314,24 @@ impl MemoryRepository for InMemoryMemoryStore {
             limit: query.limit,
             offset: query.offset,
         })
+    }
+
+    async fn find_history_by_memory_id(
+        &self,
+        id: MemoryId,
+    ) -> Result<Vec<MemoryRecord>, ApplicationError> {
+        let guard = self.records.lock().unwrap();
+        let Some(target) = guard.get(&id) else {
+            return Ok(Vec::new());
+        };
+        let lineage = target.lineage_id;
+        let mut versions: Vec<MemoryRecord> = guard
+            .values()
+            .filter(|r| r.lineage_id == lineage)
+            .cloned()
+            .collect();
+        versions.sort_by_key(|v| (v.version, v.recorded_at));
+        Ok(versions)
     }
 
     async fn delete(&self, id: MemoryId) -> Result<bool, ApplicationError> {
@@ -350,6 +382,88 @@ impl TransactionalMemoryStore for InMemoryMemoryStore {
         }
         self.outbox.lock().unwrap().extend(events.iter().cloned());
         Ok(())
+    }
+
+    async fn create_memory_version(
+        &self,
+        target_memory_id: MemoryId,
+        new_source: Option<&MemorySource>,
+        version_input: &NewVersionInput,
+        idempotency: Option<DeferredVersionIdempotency>,
+    ) -> Result<MemoryVersionTransition, ApplicationError> {
+        let mut records = self.records.lock().unwrap();
+        let mut old = records.get(&target_memory_id).cloned().ok_or_else(|| {
+            ApplicationError::from(DomainError::NotFound {
+                entity: "memory",
+                id: target_memory_id.to_string(),
+            })
+        })?;
+        if !old.is_active() {
+            return Err(ApplicationError::from(DomainError::Conflict(format!(
+                "memory {} is already '{}'",
+                old.id,
+                old.lifecycle_status.as_str()
+            ))));
+        }
+        let new_ver = old.supersede_with_new_version(version_input.clone())?;
+        let sup_ev = OutboxEvent::memory_superseded(
+            old.id,
+            old.source_id,
+            new_ver.id,
+            old.supersession_reason.as_deref(),
+        );
+        let cr_ev = OutboxEvent::memory_created(&new_ver);
+        let transition = MemoryVersionTransition {
+            superseded_memory: old.clone(),
+            new_version: new_ver.clone(),
+            outbox_event_ids: vec![sup_ev.id, cr_ev.id],
+        };
+        if let (Some(idem_store), Some(def)) = (&self.idempotency, idempotency) {
+            let body = (def.format_body)(&transition)?;
+            idem_store.complete_in_tx(&IdempotencyCompletion {
+                lease: def.lease,
+                status_code: def.status_code,
+                response_body: body,
+            })?;
+        }
+        if let Some(src) = new_source {
+            self.sources.lock().unwrap().insert(src.id, src.clone());
+        }
+        records.insert(old.id, old);
+        records.insert(new_ver.id, new_ver);
+        self.outbox.lock().unwrap().extend([sup_ev, cr_ev]);
+        Ok(transition)
+    }
+
+    async fn archive_memory_with_event(
+        &self,
+        memory_id: MemoryId,
+    ) -> Result<Option<MemoryArchiveTransition>, ApplicationError> {
+        let mut records = self.records.lock().unwrap();
+        let Some(mut rec) = records.get(&memory_id).cloned() else {
+            return Ok(None);
+        };
+        if rec.lifecycle_status == MemoryLifecycleStatus::Archived {
+            return Ok(Some(MemoryArchiveTransition {
+                archived_memory: rec,
+                outbox_event_id: None,
+                already_archived: true,
+            }));
+        }
+        if rec.lifecycle_status == MemoryLifecycleStatus::Superseded {
+            return Err(ApplicationError::from(DomainError::Conflict(
+                "cannot archive superseded historical record".to_owned(),
+            )));
+        }
+        rec.archive()?;
+        let ev = OutboxEvent::memory_archived(rec.id, rec.source_id);
+        records.insert(rec.id, rec.clone());
+        self.outbox.lock().unwrap().push(ev.clone());
+        Ok(Some(MemoryArchiveTransition {
+            archived_memory: rec,
+            outbox_event_id: Some(ev.id),
+            already_archived: false,
+        }))
     }
 
     async fn delete_memory_with_event(
@@ -495,13 +609,16 @@ fn build_app_with_limit(
     ]));
     let memory_services = MemoryServices {
         create_manual: Arc::new(CreateManualMemoryUseCase::new(store.clone())),
+        create_version: Arc::new(CreateMemoryVersionUseCase::new(store.clone())),
         ingest: Arc::new(IngestMemoryUseCase::new(
             extractor.clone(),
             store.clone(),
             max_document_bytes,
         )),
         get: Arc::new(GetMemoryUseCase::new(store.clone())),
+        get_history: Arc::new(GetMemoryHistoryUseCase::new(store.clone())),
         list: Arc::new(ListMemoriesUseCase::new(store.clone())),
+        archive: Arc::new(ArchiveMemoryUseCase::new(store.clone())),
         delete: Arc::new(DeleteMemoryUseCase::new(store.clone(), store.clone())),
         ingestion_health: Arc::new(GetIngestionHealthUseCase::new(extractor)),
         idempotency: Some(idem),
@@ -1048,4 +1165,152 @@ async fn idempotency_preserves_exact_json_numbers_and_rejects_stale_lease() {
     assert!(matches!(err, ApplicationError::IdempotencyConflict(_)));
     assert!(fenced_store.records.lock().unwrap().is_empty());
     assert!(fenced_store.outbox.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn version_history_archive_and_temporal_routes_work_end_to_end() {
+    let (app, store) = build_app(ExtractorBehavior::Unconfigured);
+
+    let create_res = app
+        .clone()
+        .oneshot(json_request(
+            Method::POST,
+            "/api/v1/memories",
+            &json!({
+                "memory_type": "preference",
+                "content": "I prefer Python for backend development.",
+                "source_type": "manual",
+                "valid_from": "2026-01-15T00:00:00Z"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let v1 = json_body(create_res).await["memory"].clone();
+    let v1_id = v1["id"].as_str().unwrap().to_owned();
+    assert_eq!(v1["lifecycle_status"], "active");
+    assert_eq!(v1["version"], 1);
+
+    let ver_payload = json!({
+        "content": "I now prefer Rust for backend development.",
+        "source_type": "manual",
+        "valid_from": "2026-06-01T00:00:00Z",
+        "old_valid_until": "2026-06-01T00:00:00Z",
+        "supersession_reason": "Adopted Rust Edition 2024"
+    });
+    let update_req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/api/v1/memories/{v1_id}/versions"))
+        .header("content-type", "application/json")
+        .header("Idempotency-Key", "ver-update-key-1")
+        .body(Body::from(ver_payload.to_string()))
+        .unwrap();
+    let ver_res = app.clone().oneshot(update_req).await.unwrap();
+    assert_eq!(ver_res.status(), StatusCode::CREATED);
+    let ver_json = json_body(ver_res).await;
+    let v2_id = ver_json["new_version"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        ver_json["superseded_memory"]["lifecycle_status"],
+        "superseded"
+    );
+    assert_eq!(ver_json["new_version"]["version"], 2);
+    assert_eq!(ver_json["new_version"]["supersedes_memory_id"], v1_id);
+    assert_eq!(ver_json["outbox_event_ids"].as_array().unwrap().len(), 2);
+
+    // Same Idempotency-Key replays cached version response cleanly without conflict.
+    let replay_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/memories/{v1_id}/versions"))
+                .header("content-type", "application/json")
+                .header("Idempotency-Key", "ver-update-key-1")
+                .body(Body::from(ver_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_res.status(), StatusCode::CREATED);
+    assert_eq!(json_body(replay_res).await["new_version"]["id"], v2_id);
+
+    // Cannot supersede already superseded v1 with a different key.
+    let race_res = app
+        .clone()
+        .oneshot(json_request(
+            Method::POST,
+            &format!("/api/v1/memories/{v1_id}/versions"),
+            &json!({ "content": "Conflicting branch" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(race_res.status(), StatusCode::CONFLICT);
+
+    assert_history_and_archive_flows(&app, &v1_id, &v2_id).await;
+    assert_eq!(store.outbox.lock().unwrap().len(), 4);
+}
+
+async fn assert_history_and_archive_flows(app: &axum::Router, v1_id: &str, v2_id: &str) {
+    let hist_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/v1/memories/{v1_id}/history"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hist_res.status(), StatusCode::OK);
+    let hist_json = json_body(hist_res).await;
+    assert_eq!(hist_json["total_versions"], 2);
+    assert_eq!(hist_json["current_active_memory"]["id"], v2_id);
+
+    let arch_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/memories/{v2_id}/archive"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(arch_res.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(arch_res).await["memory"]["lifecycle_status"],
+        "archived"
+    );
+
+    let list_active = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/memories")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(list_active["total"], 0);
+
+    let list_hist = json_body(
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/memories?include_historical=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(list_hist["total"], 2);
 }

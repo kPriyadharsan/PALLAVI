@@ -3,11 +3,19 @@
 //! Defines repository traits, vector storage ports, embedding/extraction contracts,
 //! transactional outbox interfaces, and application-level use cases.
 
+pub mod context;
 pub mod error;
 pub mod indexing;
 pub mod ports;
 pub mod retrieval;
 pub mod use_cases;
+
+pub use context::{
+    AssembleContextInput, AssembleContextResult, AssembleContextUseCase,
+    ConservativeEstimatedTokenCounter, ContextAssemblyPolicy, DuplicateOverlapSuggestion,
+    ExcludedContextCandidate, PriorityScoreBreakdown, SelectedContextMemory, TokenCountMethod,
+    TokenCounter, WhitespaceExactTokenCounter, build_token_counter, compute_memory_priority,
+};
 
 pub use error::ApplicationError;
 pub use indexing::{
@@ -15,23 +23,27 @@ pub use indexing::{
     ReindexMemoriesUseCase, ReindexMode, ReindexReport, build_memory_vector_point,
 };
 pub use ports::{
-    DenseSparseEmbedding, DependencyCheckResult, DependencyHealthState, DependencyProbe,
-    EmbeddingBatchResult, EmbeddingHealth, EmbeddingInput, EmbeddingProvider,
+    DeferredVersionIdempotency, DenseSparseEmbedding, DependencyCheckResult, DependencyHealthState,
+    DependencyProbe, EmbeddingBatchResult, EmbeddingHealth, EmbeddingInput, EmbeddingProvider,
     ExtractionCandidateDto, ExtractionDocumentPayload, ExtractionHealth, ExtractionProvider,
-    ExtractionRequest, ExtractionResponse, IdempotencyBeginOutcome, IdempotencyCompletion,
-    IdempotencyLease, IdempotencyStore, ListMemoriesQuery, MemoryPage, MemoryRepository,
-    MemorySourceRepository, OutboxRecoveryReport, OutboxRepository, OutboxStats, RerankCandidate,
-    RerankProvider, RerankResult, SparseVectorData, TransactionalMemoryStore, VectorCollectionSpec,
-    VectorCollectionStatus, VectorDistanceMetric, VectorFilter, VectorSearchHit, VectorSearchQuery,
-    VectorStore, VectorUpsertPoint,
+    ExtractionRequest, ExtractionResponse, HistoricalSearchQuery, IdempotencyBeginOutcome,
+    IdempotencyCompletion, IdempotencyLease, IdempotencyStore, ListMemoriesQuery,
+    MemoryArchiveTransition, MemoryPage, MemoryRepository, MemorySourceRepository,
+    MemoryVersionTransition, OutboxRecoveryReport, OutboxRepository, OutboxStats, RerankCandidate,
+    RerankHealth, RerankOutput, RerankProvider, RerankResult, SparseVectorData,
+    TransactionalMemoryStore, VectorCollectionSpec, VectorCollectionStatus, VectorDistanceMetric,
+    VectorFilter, VectorSearchHit, VectorSearchQuery, VectorStore, VectorUpsertPoint,
 };
 pub use retrieval::{
     FusedRankCandidate, RankedMemoryHit, SearchMemoriesInput, SearchMemoriesResult,
     SearchMemoriesUseCase, fuse_reciprocal_rank,
 };
 pub use use_cases::{
-    CheckReadinessUseCase, CreateManualMemoryInput, CreateManualMemoryUseCase, CreatedMemoryResult,
-    DeleteMemoryUseCase, EnsureVectorCollectionUseCase, GetIngestionHealthUseCase,
+    ArchiveMemoryResult, ArchiveMemoryUseCase, CheckReadinessUseCase, CreateManualMemoryInput,
+    CreateManualMemoryUseCase, CreateMemoryVersionInput, CreateMemoryVersionResult,
+    CreateMemoryVersionUseCase, CreatedMemoryResult, DeleteMemoryUseCase,
+    EnsureVectorCollectionUseCase, GetIngestionHealthUseCase, GetMemoryHistoryUseCase,
     GetMemoryUseCase, IngestDocumentInput, IngestMemoryInput, IngestMemoryUseCase, IngestionResult,
-    ListMemoriesUseCase, ReadinessReport, RegisterMemoryInput, RegisterMemoryUseCase,
+    ListMemoriesUseCase, MemoryHistoryResult, ReadinessReport, RegisterMemoryInput,
+    RegisterMemoryUseCase,
 };

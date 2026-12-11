@@ -90,6 +90,10 @@ impl FromStr for OutboxAggregateType {
 pub enum OutboxEventType {
     #[serde(rename = "memory.created")]
     MemoryCreated,
+    #[serde(rename = "memory.superseded")]
+    MemorySuperseded,
+    #[serde(rename = "memory.archived")]
+    MemoryArchived,
     #[serde(rename = "memory.deleted")]
     MemoryDeleted,
 }
@@ -98,6 +102,8 @@ impl OutboxEventType {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::MemoryCreated => "memory.created",
+            Self::MemorySuperseded => "memory.superseded",
+            Self::MemoryArchived => "memory.archived",
             Self::MemoryDeleted => "memory.deleted",
         }
     }
@@ -115,6 +121,8 @@ impl FromStr for OutboxEventType {
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value.trim().to_ascii_lowercase().as_str() {
             "memory.created" => Ok(Self::MemoryCreated),
+            "memory.superseded" => Ok(Self::MemorySuperseded),
+            "memory.archived" => Ok(Self::MemoryArchived),
             "memory.deleted" => Ok(Self::MemoryDeleted),
             other => Err(DomainError::Validation(format!(
                 "unsupported outbox event_type '{other}'"
@@ -203,6 +211,65 @@ impl OutboxEvent {
                 "memory_type": memory.memory_type.as_str(),
                 "source": memory.source,
                 "source_id": memory.source_id.map(|id| id.as_uuid()),
+                "occurred_at": now,
+            }),
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            max_attempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
+            locked_by: None,
+            locked_until: None,
+            available_at: now,
+            created_at: now,
+            processed_at: None,
+            last_error: None,
+        }
+    }
+
+    /// Builds an idempotent `memory.superseded` outbox event to prune an outdated version from active Qdrant search.
+    pub fn memory_superseded(
+        superseded_memory_id: MemoryId,
+        source_id: Option<MemorySourceId>,
+        superseded_by_memory_id: MemoryId,
+        reason: Option<&str>,
+    ) -> Self {
+        let now = Utc::now();
+        Self {
+            id: OutboxEventId::new(),
+            aggregate_type: OutboxAggregateType::Memory,
+            aggregate_id: superseded_memory_id.as_uuid(),
+            event_type: OutboxEventType::MemorySuperseded,
+            payload: json!({
+                "event_version": 1,
+                "memory_id": superseded_memory_id.as_uuid(),
+                "source_id": source_id.map(|id| id.as_uuid()),
+                "superseded_by_memory_id": superseded_by_memory_id.as_uuid(),
+                "supersession_reason": reason,
+                "occurred_at": now,
+            }),
+            status: OutboxStatus::Pending,
+            attempts: 0,
+            max_attempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
+            locked_by: None,
+            locked_until: None,
+            available_at: now,
+            created_at: now,
+            processed_at: None,
+            last_error: None,
+        }
+    }
+
+    /// Builds an idempotent `memory.archived` outbox event to remove an archived memory from active Qdrant search.
+    pub fn memory_archived(memory_id: MemoryId, source_id: Option<MemorySourceId>) -> Self {
+        let now = Utc::now();
+        Self {
+            id: OutboxEventId::new(),
+            aggregate_type: OutboxAggregateType::Memory,
+            aggregate_id: memory_id.as_uuid(),
+            event_type: OutboxEventType::MemoryArchived,
+            payload: json!({
+                "event_version": 1,
+                "memory_id": memory_id.as_uuid(),
+                "source_id": source_id.map(|id| id.as_uuid()),
                 "occurred_at": now,
             }),
             status: OutboxStatus::Pending,

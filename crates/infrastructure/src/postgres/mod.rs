@@ -7,12 +7,14 @@ use std::time::Instant;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use pallavi_application::{
-    ApplicationError, DependencyCheckResult, DependencyHealthState, DependencyProbe,
-    IdempotencyCompletion, ListMemoriesQuery, MemoryPage, MemoryRepository, MemorySourceRepository,
-    TransactionalMemoryStore,
+    ApplicationError, DeferredVersionIdempotency, DependencyCheckResult, DependencyHealthState,
+    DependencyProbe, HistoricalSearchQuery, IdempotencyCompletion, ListMemoriesQuery,
+    MemoryArchiveTransition, MemoryPage, MemoryRepository, MemorySourceRepository,
+    MemoryVersionTransition, TransactionalMemoryStore,
 };
 use pallavi_domain::{
-    MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType, OutboxEvent, SourceKind,
+    DomainError, MemoryId, MemoryLifecycleStatus, MemoryRecord, MemorySource, MemorySourceId,
+    MemoryType, NewVersionInput, OutboxEvent, SourceKind,
 };
 use serde_json::Value;
 use sqlx::postgres::{PgPoolOptions, PgRow};
@@ -164,6 +166,15 @@ async fn insert_source_tx(
     Ok(())
 }
 
+macro_rules! memory_select_cols {
+    () => {
+        "id, memory_type, content, source, source_id, importance, confidence, metadata, \
+         lifecycle_status, lineage_id, version, supersedes_memory_id, superseded_by_memory_id, \
+         recorded_at, valid_from, valid_until, superseded_at, archived_at, supersession_reason, \
+         created_at, updated_at"
+    };
+}
+
 async fn insert_memory_tx(
     tx: &mut Transaction<'_, Postgres>,
     memory: &MemoryRecord,
@@ -179,10 +190,24 @@ async fn insert_memory_tx(
             importance,
             confidence,
             metadata,
+            lifecycle_status,
+            lineage_id,
+            version,
+            supersedes_memory_id,
+            superseded_by_memory_id,
+            recorded_at,
+            valid_from,
+            valid_until,
+            superseded_at,
+            archived_at,
+            supersession_reason,
             created_at,
             updated_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8,
+            $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+        )
         ",
     )
     .bind(memory.id.as_uuid())
@@ -193,11 +218,33 @@ async fn insert_memory_tx(
     .bind(memory.importance.value())
     .bind(memory.confidence.value())
     .bind(&memory.metadata)
+    .bind(memory.lifecycle_status.as_str())
+    .bind(memory.lineage_id.as_uuid())
+    .bind(memory.version)
+    .bind(memory.supersedes_memory_id.map(|id| id.as_uuid()))
+    .bind(memory.superseded_by_memory_id.map(|id| id.as_uuid()))
+    .bind(memory.recorded_at)
+    .bind(memory.valid_from)
+    .bind(memory.valid_until)
+    .bind(memory.superseded_at)
+    .bind(memory.archived_at)
+    .bind(memory.supersession_reason.as_deref())
     .bind(memory.created_at)
     .bind(memory.updated_at)
     .execute(&mut **tx)
     .await
     .map_err(|err| {
+        if let sqlx::Error::Database(db_err) = &err
+            && db_err.code().as_deref() == Some("23505")
+            && matches!(
+                db_err.constraint(),
+                Some("idx_memories_unique_supersedes" | "idx_memories_lineage_version")
+            )
+        {
+            return ApplicationError::from(DomainError::Conflict(
+                "memory version conflict while persisting new version".to_owned(),
+            ));
+        }
         tracing::error!(error = %err, memory_id = %memory.id, "failed inserting memory record");
         ApplicationError::Persistence("failed to persist memory record".to_owned())
     })?;
@@ -285,6 +332,190 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
         Ok(())
     }
 
+    async fn create_memory_version(
+        &self,
+        target_memory_id: MemoryId,
+        new_source: Option<&MemorySource>,
+        version_input: &NewVersionInput,
+        idempotency: Option<DeferredVersionIdempotency>,
+    ) -> Result<MemoryVersionTransition, ApplicationError> {
+        let mut tx = self.pool.begin().await.map_err(|err| {
+            tracing::error!(error = %err, "failed beginning version update transaction");
+            ApplicationError::Persistence("failed to start database transaction".to_owned())
+        })?;
+
+        let existing_row = sqlx::query(concat!(
+            "SELECT ",
+            memory_select_cols!(),
+            " FROM memories WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(target_memory_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, memory_id = %target_memory_id, "failed locking memory for version update");
+                ApplicationError::Persistence("failed to lock memory record".to_owned())
+            })?
+            .ok_or_else(|| {
+                ApplicationError::from(DomainError::NotFound {
+                    entity: "memory",
+                    id: target_memory_id.to_string(),
+                })
+            })?;
+
+        let mut old_record = map_memory_row(&existing_row)?;
+        if !old_record.is_active() {
+            tx.rollback().await.ok();
+            return Err(ApplicationError::from(DomainError::Conflict(format!(
+                "memory {} is in '{}' state and cannot be superseded",
+                old_record.id,
+                old_record.lifecycle_status.as_str()
+            ))));
+        }
+
+        let new_version = old_record.supersede_with_new_version(version_input.clone())?;
+
+        if let Some(src) = new_source {
+            insert_source_tx(&mut tx, src).await?;
+        }
+        insert_memory_tx(&mut tx, &new_version).await?;
+
+        sqlx::query(
+            r"
+            UPDATE memories
+            SET
+                lifecycle_status = 'superseded',
+                superseded_at = $2,
+                superseded_by_memory_id = $3,
+                valid_until = $4,
+                supersession_reason = $5,
+                updated_at = $2
+            WHERE id = $1 AND lifecycle_status = 'active'
+            ",
+        )
+        .bind(old_record.id.as_uuid())
+        .bind(old_record.superseded_at)
+        .bind(new_version.id.as_uuid())
+        .bind(old_record.valid_until)
+        .bind(old_record.supersession_reason.as_deref())
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, memory_id = %old_record.id, "failed marking old version superseded");
+            ApplicationError::Persistence("failed updating superseded memory".to_owned())
+        })?;
+
+        let sup_event = OutboxEvent::memory_superseded(
+            old_record.id,
+            old_record.source_id,
+            new_version.id,
+            old_record.supersession_reason.as_deref(),
+        );
+        let created_event = OutboxEvent::memory_created(&new_version);
+        insert_outbox_event_tx(&mut tx, &sup_event).await?;
+        insert_outbox_event_tx(&mut tx, &created_event).await?;
+
+        let transition = MemoryVersionTransition {
+            superseded_memory: old_record,
+            new_version,
+            outbox_event_ids: vec![sup_event.id, created_event.id],
+        };
+
+        if let Some(def) = idempotency {
+            let body = (def.format_body)(&transition)?;
+            let completion = IdempotencyCompletion {
+                lease: def.lease,
+                status_code: def.status_code,
+                response_body: body,
+            };
+            complete_idempotency_tx(&mut tx, &completion).await?;
+        }
+
+        tx.commit().await.map_err(|err| {
+            tracing::error!(error = %err, target_memory_id = %target_memory_id, "failed committing version transaction");
+            ApplicationError::Persistence("failed committing version transaction".to_owned())
+        })?;
+
+        Ok(transition)
+    }
+
+    async fn archive_memory_with_event(
+        &self,
+        memory_id: MemoryId,
+    ) -> Result<Option<MemoryArchiveTransition>, ApplicationError> {
+        let mut tx = self.pool.begin().await.map_err(|err| {
+            tracing::error!(error = %err, "failed beginning archive transaction");
+            ApplicationError::Persistence("failed to start database transaction".to_owned())
+        })?;
+
+        let Some(row) = sqlx::query(concat!(
+            "SELECT ",
+            memory_select_cols!(),
+            " FROM memories WHERE id = $1 FOR UPDATE"
+        ))
+        .bind(memory_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, memory_id = %memory_id, "failed locking memory for archive");
+                ApplicationError::Persistence("failed to lock memory record".to_owned())
+            })?
+        else {
+            tx.rollback().await.ok();
+            return Ok(None);
+        };
+
+        let mut record = map_memory_row(&row)?;
+        if record.lifecycle_status == MemoryLifecycleStatus::Archived {
+            tx.commit().await.ok();
+            return Ok(Some(MemoryArchiveTransition {
+                archived_memory: record,
+                outbox_event_id: None,
+                already_archived: true,
+            }));
+        }
+        if record.lifecycle_status == MemoryLifecycleStatus::Superseded {
+            tx.rollback().await.ok();
+            return Err(ApplicationError::from(DomainError::Conflict(
+                "cannot archive a superseded historical memory version".to_owned(),
+            )));
+        }
+
+        record.archive()?;
+        sqlx::query(
+            r"
+            UPDATE memories
+            SET
+                lifecycle_status = 'archived',
+                archived_at = $2,
+                updated_at = $2
+            WHERE id = $1
+            ",
+        )
+        .bind(record.id.as_uuid())
+        .bind(record.archived_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, memory_id = %memory_id, "failed updating archived status");
+            ApplicationError::Persistence("failed archiving memory record".to_owned())
+        })?;
+
+        let event = OutboxEvent::memory_archived(record.id, record.source_id);
+        insert_outbox_event_tx(&mut tx, &event).await?;
+
+        tx.commit().await.map_err(|err| {
+            tracing::error!(error = %err, memory_id = %memory_id, "failed committing archive transaction");
+            ApplicationError::Persistence("failed committing archive transaction".to_owned())
+        })?;
+
+        Ok(Some(MemoryArchiveTransition {
+            archived_memory: record,
+            outbox_event_id: Some(event.id),
+            already_archived: false,
+        }))
+    }
+
     async fn delete_memory_with_event(
         &self,
         memory_id: MemoryId,
@@ -348,23 +579,11 @@ impl MemoryRepository for PgMemoryRepository {
     }
 
     async fn find_by_id(&self, id: MemoryId) -> Result<Option<MemoryRecord>, ApplicationError> {
-        let row = sqlx::query(
-            r"
-            SELECT
-                id,
-                memory_type,
-                content,
-                source,
-                source_id,
-                importance,
-                confidence,
-                metadata,
-                created_at,
-                updated_at
-            FROM memories
-            WHERE id = $1
-            ",
-        )
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            memory_select_cols!(),
+            " FROM memories WHERE id = $1"
+        ))
         .bind(id.as_uuid())
         .fetch_optional(&self.pool)
         .await
@@ -381,23 +600,11 @@ impl MemoryRepository for PgMemoryRepository {
             return Ok(Vec::new());
         }
         let uuids: Vec<Uuid> = ids.iter().map(MemoryId::as_uuid).collect();
-        let rows = sqlx::query(
-            r"
-            SELECT
-                id,
-                memory_type,
-                content,
-                source,
-                source_id,
-                importance,
-                confidence,
-                metadata,
-                created_at,
-                updated_at
-            FROM memories
-            WHERE id = ANY($1)
-            ",
-        )
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            memory_select_cols!(),
+            " FROM memories WHERE id = ANY($1)"
+        ))
         .bind(&uuids)
         .fetch_all(&self.pool)
         .await
@@ -418,6 +625,8 @@ impl MemoryRepository for PgMemoryRepository {
         let page = self
             .list_page(ListMemoriesQuery {
                 memory_type,
+                lifecycle_status: None,
+                include_historical: false,
                 limit,
                 offset,
             })
@@ -429,86 +638,48 @@ impl MemoryRepository for PgMemoryRepository {
         let clamped_limit = query.limit.clamp(1, 100);
         let limit_i64 = i64::from(clamped_limit);
         let offset_i64 = i64::from(query.offset);
+        let type_filter: Option<&str> = query.memory_type.map(|t| t.as_str());
+        let status_filter: Option<&str> = query
+            .lifecycle_status
+            .map(|s| s.as_str())
+            .or_else(|| (!query.include_historical).then_some("active"));
 
-        let (total_i64, rows) = if let Some(kind) = query.memory_type {
-            let total: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE memory_type = $1")
-                    .bind(kind.as_str())
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(|err| {
-                        tracing::error!(error = %err, "failed counting filtered memories");
-                        ApplicationError::Persistence("failed to list memory records".to_owned())
-                    })?;
+        let total_i64: i64 = sqlx::query_scalar(
+            r"
+            SELECT COUNT(*)
+            FROM memories
+            WHERE ($1::varchar IS NULL OR memory_type = $1)
+              AND ($2::varchar IS NULL OR lifecycle_status = $2)
+            ",
+        )
+        .bind(type_filter)
+        .bind(status_filter)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed counting filtered memories");
+            ApplicationError::Persistence("failed to list memory records".to_owned())
+        })?;
 
-            let rows = sqlx::query(
-                r"
-                SELECT
-                    id,
-                    memory_type,
-                    content,
-                    source,
-                    source_id,
-                    importance,
-                    confidence,
-                    metadata,
-                    created_at,
-                    updated_at
-                FROM memories
-                WHERE memory_type = $1
-                ORDER BY created_at DESC, id DESC
-                LIMIT $2 OFFSET $3
-                ",
-            )
-            .bind(kind.as_str())
-            .bind(limit_i64)
-            .bind(offset_i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|err| {
-                tracing::error!(error = %err, "failed listing filtered memories");
-                ApplicationError::Persistence("failed to list memory records".to_owned())
-            })?;
-
-            (total, rows)
-        } else {
-            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|err| {
-                    tracing::error!(error = %err, "failed counting memories");
-                    ApplicationError::Persistence("failed to list memory records".to_owned())
-                })?;
-
-            let rows = sqlx::query(
-                r"
-                SELECT
-                    id,
-                    memory_type,
-                    content,
-                    source,
-                    source_id,
-                    importance,
-                    confidence,
-                    metadata,
-                    created_at,
-                    updated_at
-                FROM memories
-                ORDER BY created_at DESC, id DESC
-                LIMIT $1 OFFSET $2
-                ",
-            )
-            .bind(limit_i64)
-            .bind(offset_i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|err| {
-                tracing::error!(error = %err, "failed listing memories");
-                ApplicationError::Persistence("failed to list memory records".to_owned())
-            })?;
-
-            (total, rows)
-        };
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            memory_select_cols!(),
+            " FROM memories \
+             WHERE ($1::varchar IS NULL OR memory_type = $1) \
+               AND ($2::varchar IS NULL OR lifecycle_status = $2) \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT $3 OFFSET $4"
+        ))
+        .bind(type_filter)
+        .bind(status_filter)
+        .bind(limit_i64)
+        .bind(offset_i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed listing filtered memories");
+            ApplicationError::Persistence("failed to list memory records".to_owned())
+        })?;
 
         let items = rows
             .iter()
@@ -521,6 +692,118 @@ impl MemoryRepository for PgMemoryRepository {
             limit: clamped_limit,
             offset: query.offset,
         })
+    }
+
+    async fn find_history_by_memory_id(
+        &self,
+        id: MemoryId,
+    ) -> Result<Vec<MemoryRecord>, ApplicationError> {
+        let lineage_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT lineage_id FROM memories WHERE id = $1",
+        )
+        .bind(id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, memory_id = %id, "failed looking up memory lineage");
+            ApplicationError::Persistence("failed to query memory history".to_owned())
+        })?;
+
+        let Some(lineage_uuid) = lineage_id else {
+            return Ok(Vec::new());
+        };
+
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            memory_select_cols!(),
+            " FROM memories \
+             WHERE lineage_id = $1 \
+             ORDER BY version ASC, recorded_at ASC, id ASC"
+        ))
+        .bind(lineage_uuid)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, lineage_id = %lineage_uuid, "failed listing memory version history");
+                ApplicationError::Persistence("failed to query memory history".to_owned())
+            })?;
+
+        rows.iter().map(map_memory_row).collect()
+    }
+
+    async fn search_historical(
+        &self,
+        query: &HistoricalSearchQuery,
+    ) -> Result<Vec<MemoryRecord>, ApplicationError> {
+        let tokens: Vec<String> = query
+            .query
+            .split_whitespace()
+            .map(|t| {
+                t.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_ascii_lowercase()
+            })
+            .filter(|t| t.len() >= 2)
+            .take(8)
+            .collect();
+        let patterns: Vec<String> = tokens.into_iter().map(|t| format!("%{t}%")).collect();
+        let type_filter = query.memory_type.map(|t| t.as_str().to_owned());
+        let source_filter = query
+            .source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let limit_i64 = i64::from(query.limit.clamp(1, 50));
+
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            memory_select_cols!(),
+            " FROM memories \
+             WHERE ($1::varchar IS NULL OR memory_type = $1) \
+               AND ($2::varchar IS NULL OR source = $2) \
+               AND ($3::timestamptz IS NULL OR ((valid_from IS NULL OR valid_from <= $3) AND (valid_until IS NULL OR valid_until >= $3))) \
+               AND (cardinality($4::text[]) = 0 OR content ILIKE ANY($4)) \
+             ORDER BY CASE lifecycle_status WHEN 'active' THEN 0 WHEN 'archived' THEN 1 ELSE 2 END, recorded_at DESC \
+             LIMIT $5"
+        ))
+        .bind(type_filter)
+            .bind(source_filter)
+            .bind(query.as_of)
+            .bind(&patterns)
+            .bind(limit_i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "failed executing historical PostgreSQL search");
+                ApplicationError::Persistence("failed to search historical memories".to_owned())
+            })?;
+
+        let mut records: Vec<MemoryRecord> = rows
+            .iter()
+            .map(map_memory_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        if !query.tags.is_empty() {
+            let wanted: Vec<String> = query
+                .tags
+                .iter()
+                .map(|t| t.trim().to_ascii_lowercase())
+                .filter(|t| !t.is_empty())
+                .collect();
+            records.retain(|rec| {
+                let tags = rec
+                    .metadata
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                wanted.iter().all(|w| tags.contains(w))
+            });
+        }
+        Ok(records)
     }
 
     async fn delete(&self, id: MemoryId) -> Result<bool, ApplicationError> {
@@ -620,6 +903,42 @@ fn map_memory_row(row: &PgRow) -> Result<MemoryRecord, ApplicationError> {
     let metadata: Value = row
         .try_get("metadata")
         .map_err(|err| ApplicationError::Persistence(format!("invalid metadata column: {err}")))?;
+    let lifecycle_raw: String = row.try_get("lifecycle_status").map_err(|err| {
+        ApplicationError::Persistence(format!("invalid lifecycle_status column: {err}"))
+    })?;
+    let lineage_id: Uuid = row.try_get("lineage_id").map_err(|err| {
+        ApplicationError::Persistence(format!("invalid lineage_id column: {err}"))
+    })?;
+    let version: i32 = row
+        .try_get("version")
+        .map_err(|err| ApplicationError::Persistence(format!("invalid version column: {err}")))?;
+    let supersedes_memory_id: Option<Uuid> =
+        row.try_get("supersedes_memory_id").map_err(|err| {
+            ApplicationError::Persistence(format!("invalid supersedes_memory_id column: {err}"))
+        })?;
+    let superseded_by_memory_id: Option<Uuid> =
+        row.try_get("superseded_by_memory_id").map_err(|err| {
+            ApplicationError::Persistence(format!("invalid superseded_by_memory_id column: {err}"))
+        })?;
+    let recorded_at: DateTime<Utc> = row.try_get("recorded_at").map_err(|err| {
+        ApplicationError::Persistence(format!("invalid recorded_at column: {err}"))
+    })?;
+    let valid_from: Option<DateTime<Utc>> = row.try_get("valid_from").map_err(|err| {
+        ApplicationError::Persistence(format!("invalid valid_from column: {err}"))
+    })?;
+    let valid_until: Option<DateTime<Utc>> = row.try_get("valid_until").map_err(|err| {
+        ApplicationError::Persistence(format!("invalid valid_until column: {err}"))
+    })?;
+    let superseded_at: Option<DateTime<Utc>> = row.try_get("superseded_at").map_err(|err| {
+        ApplicationError::Persistence(format!("invalid superseded_at column: {err}"))
+    })?;
+    let archived_at: Option<DateTime<Utc>> = row.try_get("archived_at").map_err(|err| {
+        ApplicationError::Persistence(format!("invalid archived_at column: {err}"))
+    })?;
+    let supersession_reason: Option<String> =
+        row.try_get("supersession_reason").map_err(|err| {
+            ApplicationError::Persistence(format!("invalid supersession_reason column: {err}"))
+        })?;
     let created_at: DateTime<Utc> = row.try_get("created_at").map_err(|err| {
         ApplicationError::Persistence(format!("invalid created_at column: {err}"))
     })?;
@@ -628,8 +947,9 @@ fn map_memory_row(row: &PgRow) -> Result<MemoryRecord, ApplicationError> {
     })?;
 
     let memory_type = MemoryType::from_str(&memory_type_raw)?;
+    let lifecycle_status = MemoryLifecycleStatus::from_str(&lifecycle_raw)?;
 
-    MemoryRecord::reconstitute(
+    MemoryRecord::reconstitute_versioned(
         MemoryId::from_uuid(id),
         memory_type,
         &content,
@@ -638,6 +958,17 @@ fn map_memory_row(row: &PgRow) -> Result<MemoryRecord, ApplicationError> {
         importance,
         confidence,
         metadata,
+        lifecycle_status,
+        MemoryId::from_uuid(lineage_id),
+        version,
+        supersedes_memory_id.map(MemoryId::from_uuid),
+        superseded_by_memory_id.map(MemoryId::from_uuid),
+        recorded_at,
+        valid_from,
+        valid_until,
+        superseded_at,
+        archived_at,
+        supersession_reason,
         created_at,
         updated_at,
     )

@@ -27,6 +27,7 @@ from pallavi_ai_worker.schemas.extraction import (
 )
 from pallavi_ai_worker.schemas.reranking import (
     RerankCandidateItem,
+    RerankerHealthResponse,
     RerankRequest,
     RerankResponse,
     RerankScoredItem,
@@ -54,6 +55,7 @@ __all__ = [
     "RerankRequest",
     "RerankResponse",
     "RerankScoredItem",
+    "RerankerHealthResponse",
     "ServiceHealthState",
     "SparseVectorPayload",
 ]

@@ -9,11 +9,13 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use pallavi_application::{
-    ApplicationError, CreateManualMemoryInput, CreatedMemoryResult, IdempotencyBeginOutcome,
-    IdempotencyLease, IngestDocumentInput, IngestMemoryInput, IngestionResult,
+    ApplicationError, CreateManualMemoryInput, CreateMemoryVersionInput, CreateMemoryVersionResult,
+    CreatedMemoryResult, IdempotencyBeginOutcome, IdempotencyLease, IngestDocumentInput,
+    IngestMemoryInput, IngestionResult,
 };
 use pallavi_domain::{
-    MemoryId, MemoryRecord, MemoryType, SourceKind, max_base64_chars_for_bytes, sha256_hex,
+    MemoryId, MemoryLifecycleStatus, MemoryRecord, MemoryType, SourceKind,
+    max_base64_chars_for_bytes, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,6 +39,17 @@ pub struct MemoryDto {
     pub importance: f32,
     pub confidence: f32,
     pub metadata: Value,
+    pub lifecycle_status: String,
+    pub lineage_id: Uuid,
+    pub version: i32,
+    pub supersedes_memory_id: Option<Uuid>,
+    pub superseded_by_memory_id: Option<Uuid>,
+    pub recorded_at: DateTime<Utc>,
+    pub valid_from: Option<DateTime<Utc>>,
+    pub valid_until: Option<DateTime<Utc>>,
+    pub superseded_at: Option<DateTime<Utc>>,
+    pub archived_at: Option<DateTime<Utc>>,
+    pub supersession_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -52,6 +65,17 @@ impl From<&MemoryRecord> for MemoryDto {
             importance: record.importance.value(),
             confidence: record.confidence.value(),
             metadata: record.metadata.clone(),
+            lifecycle_status: record.lifecycle_status.as_str().to_owned(),
+            lineage_id: record.lineage_id.as_uuid(),
+            version: record.version,
+            supersedes_memory_id: record.supersedes_memory_id.map(|id| id.as_uuid()),
+            superseded_by_memory_id: record.superseded_by_memory_id.map(|id| id.as_uuid()),
+            recorded_at: record.recorded_at,
+            valid_from: record.valid_from,
+            valid_until: record.valid_until,
+            superseded_at: record.superseded_at,
+            archived_at: record.archived_at,
+            supersession_reason: record.supersession_reason.clone(),
             created_at: record.created_at,
             updated_at: record.updated_at,
         }
@@ -70,6 +94,21 @@ impl From<&CreatedMemoryResult> for CreateMemoryHttpResponse {
             memory: MemoryDto::from(&result.memory),
             source_id: result.source.id.as_uuid(),
             outbox_event_id: result.outbox_event_id.as_uuid(),
+        }
+    }
+}
+
+impl From<&CreateMemoryVersionResult> for CreateMemoryVersionHttpResponse {
+    fn from(result: &CreateMemoryVersionResult) -> Self {
+        Self {
+            superseded_memory: MemoryDto::from(&result.superseded_memory),
+            new_version: MemoryDto::from(&result.new_version),
+            source_id: result.source.id.as_uuid(),
+            outbox_event_ids: result
+                .outbox_event_ids
+                .iter()
+                .map(pallavi_domain::OutboxEventId::as_uuid)
+                .collect(),
         }
     }
 }
@@ -111,6 +150,56 @@ pub struct CreateMemoryHttpRequest {
     #[schema(example = 1.0)]
     pub confidence: Option<f32>,
     pub metadata: Option<Value>,
+    pub valid_from: Option<DateTime<Utc>>,
+    pub valid_until: Option<DateTime<Utc>>,
+}
+
+/// Request payload for `POST /api/v1/memories/{id}/versions`.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct CreateMemoryVersionHttpRequest {
+    pub memory_type: Option<String>,
+    #[schema(example = "I now prefer Rust for backend development.")]
+    pub content: String,
+    #[schema(example = "manual")]
+    pub source_type: Option<String>,
+    #[schema(example = "Updated backend preference")]
+    pub source_title: Option<String>,
+    pub external_ref: Option<String>,
+    pub importance: Option<f32>,
+    pub confidence: Option<f32>,
+    pub metadata: Option<Value>,
+    pub valid_from: Option<DateTime<Utc>>,
+    pub valid_until: Option<DateTime<Utc>>,
+    pub old_valid_until: Option<DateTime<Utc>>,
+    pub supersession_reason: Option<String>,
+}
+
+/// Response returned after atomically superseding a memory with a newer active version.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct CreateMemoryVersionHttpResponse {
+    pub superseded_memory: MemoryDto,
+    pub new_version: MemoryDto,
+    pub source_id: Uuid,
+    pub outbox_event_ids: Vec<Uuid>,
+}
+
+/// Response returned by `GET /api/v1/memories/{id}/history`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MemoryHistoryHttpResponse {
+    pub requested_memory_id: Uuid,
+    pub lineage_id: Uuid,
+    pub total_versions: usize,
+    pub current_active_memory: Option<MemoryDto>,
+    pub versions: Vec<MemoryDto>,
+}
+
+/// Response returned by `POST /api/v1/memories/{id}/archive`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ArchiveMemoryHttpResponse {
+    pub memory: MemoryDto,
+    pub archived: bool,
+    pub already_archived: bool,
+    pub outbox_event_id: Option<Uuid>,
 }
 
 /// Response returned after atomic manual memory creation.
@@ -166,6 +255,8 @@ pub struct IngestMemoriesHttpResponse {
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ListMemoriesParams {
     pub memory_type: Option<String>,
+    pub lifecycle_status: Option<String>,
+    pub include_historical: Option<bool>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
 }
@@ -389,6 +480,8 @@ pub async fn create_memory(
                     importance: body.importance,
                     confidence: body.confidence,
                     metadata: body.metadata.unwrap_or(Value::Null),
+                    valid_from: body.valid_from,
+                    valid_until: body.valid_until,
                 },
                 lease.clone(),
                 StatusCode::CREATED.as_u16(),
@@ -524,6 +617,169 @@ pub async fn get_memory(
     Ok((StatusCode::OK, Json(MemoryDto::from(record))))
 }
 
+/// Creates a new memory version superseding an existing active memory atomically.
+#[utoipa::path(
+    post,
+    path = "/api/v1/memories/{id}/versions",
+    tag = "memories",
+    params(
+        ("id" = Uuid, Path, description = "Target active memory UUID to supersede"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional request-level idempotency key")
+    ),
+    request_body = CreateMemoryVersionHttpRequest,
+    responses(
+        (status = 201, description = "Old memory superseded and new active version created", body = CreateMemoryVersionHttpResponse),
+        (status = 400, description = "Invalid UUID or version input", body = ErrorResponse),
+        (status = 404, description = "Target memory not found", body = ErrorResponse),
+        (status = 409, description = "Memory already superseded/archived or Idempotency-Key conflict", body = ErrorResponse)
+    )
+)]
+pub async fn create_memory_version(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<CreateMemoryVersionHttpRequest>,
+) -> Result<Response, ApiError> {
+    let services = require_memory_services(&state)?;
+    let target_uuid = parse_uuid_param(&raw_id)?;
+    let endpoint_key = format!("POST /api/v1/memories/{target_uuid}/versions");
+    let request_hash = hash_request_payload(&body)?;
+    let lease =
+        match acquire_idempotency_or_replay(services, &headers, &endpoint_key, &request_hash)
+            .await?
+        {
+            Ok(lease) => lease,
+            Err(cached_response) => return Ok(cached_response),
+        };
+
+    let execution = execute_create_version(services, target_uuid, body, lease.clone()).await;
+    match execution {
+        Ok(payload) => Ok((StatusCode::CREATED, Json(payload)).into_response()),
+        Err(err) => {
+            if let (Some(lease), Some(idem_store)) = (&lease, &services.idempotency) {
+                let _ = idem_store.fail_request(lease).await;
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn execute_create_version(
+    services: &MemoryServices,
+    target_uuid: Uuid,
+    body: CreateMemoryVersionHttpRequest,
+    lease: Option<IdempotencyLease>,
+) -> Result<CreateMemoryVersionHttpResponse, ApiError> {
+    let memory_type = match body.memory_type {
+        Some(raw) if !raw.trim().is_empty() => Some(MemoryType::from_str(&raw).map_err(|err| {
+            ApiError::new(StatusCode::BAD_REQUEST, "validation_error", err.to_string())
+        })?),
+        _ => None,
+    };
+    let source_type = match body.source_type {
+        Some(raw) => SourceKind::from_str(&raw).map_err(|err| {
+            ApiError::new(StatusCode::BAD_REQUEST, "validation_error", err.to_string())
+        })?,
+        None => SourceKind::Manual,
+    };
+
+    let result = services
+        .create_version
+        .execute_with_idempotency(
+            CreateMemoryVersionInput {
+                target_memory_id: MemoryId::from_uuid(target_uuid),
+                memory_type,
+                content: body.content,
+                source_type,
+                source_title: body.source_title,
+                external_ref: body.external_ref,
+                importance: body.importance,
+                confidence: body.confidence,
+                metadata: body.metadata.unwrap_or(Value::Null),
+                valid_from: body.valid_from,
+                valid_until: body.valid_until,
+                old_valid_until: body.old_valid_until,
+                supersession_reason: body.supersession_reason,
+            },
+            lease,
+            StatusCode::CREATED.as_u16(),
+            |res| serialize_exact_json(&CreateMemoryVersionHttpResponse::from(res)),
+        )
+        .await?;
+
+    Ok(CreateMemoryVersionHttpResponse::from(&result))
+}
+
+/// Retrieves full chronological version lineage for any memory ID.
+#[utoipa::path(
+    get,
+    path = "/api/v1/memories/{id}/history",
+    tag = "memories",
+    params(
+        ("id" = Uuid, Path, description = "Any memory version UUID in the lineage")
+    ),
+    responses(
+        (status = 200, description = "Full chronological version history", body = MemoryHistoryHttpResponse),
+        (status = 400, description = "Invalid UUID", body = ErrorResponse),
+        (status = 404, description = "Memory not found", body = ErrorResponse)
+    )
+)]
+pub async fn get_memory_history(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<(StatusCode, Json<MemoryHistoryHttpResponse>), ApiError> {
+    let services = require_memory_services(&state)?;
+    let uuid = parse_uuid_param(&raw_id)?;
+    let history = services
+        .get_history
+        .execute(MemoryId::from_uuid(uuid))
+        .await?;
+    let versions: Vec<MemoryDto> = history.versions.iter().map(MemoryDto::from).collect();
+    Ok((
+        StatusCode::OK,
+        Json(MemoryHistoryHttpResponse {
+            requested_memory_id: history.requested_memory_id.as_uuid(),
+            lineage_id: history.lineage_id.as_uuid(),
+            total_versions: versions.len(),
+            current_active_memory: history.current_active_memory.as_ref().map(MemoryDto::from),
+            versions,
+        }),
+    ))
+}
+
+/// Explicitly archives an active memory, preserving history in PostgreSQL while removing it from active search.
+#[utoipa::path(
+    post,
+    path = "/api/v1/memories/{id}/archive",
+    tag = "memories",
+    params(
+        ("id" = Uuid, Path, description = "Memory record UUID to archive")
+    ),
+    responses(
+        (status = 200, description = "Memory archived and outbox event recorded", body = ArchiveMemoryHttpResponse),
+        (status = 400, description = "Invalid UUID", body = ErrorResponse),
+        (status = 404, description = "Memory not found", body = ErrorResponse),
+        (status = 409, description = "Cannot archive an already superseded memory version", body = ErrorResponse)
+    )
+)]
+pub async fn archive_memory(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<(StatusCode, Json<ArchiveMemoryHttpResponse>), ApiError> {
+    let services = require_memory_services(&state)?;
+    let uuid = parse_uuid_param(&raw_id)?;
+    let res = services.archive.execute(MemoryId::from_uuid(uuid)).await?;
+    Ok((
+        StatusCode::OK,
+        Json(ArchiveMemoryHttpResponse {
+            memory: MemoryDto::from(&res.memory),
+            archived: true,
+            already_archived: res.already_archived,
+            outbox_event_id: res.outbox_event_id.map(|id| id.as_uuid()),
+        }),
+    ))
+}
+
 /// Lists authoritative memory records newest-first with optional filtering and pagination.
 #[utoipa::path(
     get,
@@ -547,9 +803,24 @@ pub async fn list_memories(
         _ => None,
     };
 
+    let lifecycle_status = match params.lifecycle_status {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(MemoryLifecycleStatus::from_str(&raw).map_err(|err| {
+                ApiError::new(StatusCode::BAD_REQUEST, "validation_error", err.to_string())
+            })?)
+        }
+        _ => None,
+    };
+
     let page = services
         .list
-        .execute(memory_type, params.limit, params.offset)
+        .execute_filtered(
+            memory_type,
+            lifecycle_status,
+            params.include_historical.unwrap_or(false),
+            params.limit,
+            params.offset,
+        )
         .await?;
 
     Ok((

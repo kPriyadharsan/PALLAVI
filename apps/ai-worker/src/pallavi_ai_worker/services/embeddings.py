@@ -5,6 +5,7 @@ import importlib.util
 import logging
 import math
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from pallavi_ai_worker.schemas.embeddings import (
     SparseVectorPayload,
 )
 from pallavi_ai_worker.services.base import LazyModelService, ModelNotInitializedError
+from pallavi_ai_worker.services.residency import ModelResidencyCoordinator
 
 logger = logging.getLogger("pallavi_ai_worker.embeddings")
 
@@ -55,6 +57,10 @@ class EmbeddingBackend(ABC):
     @abstractmethod
     def load(self) -> None: ...
 
+    def unload(self) -> bool:
+        """Releases resident model weights if loaded."""
+        return False
+
     @abstractmethod
     def encode_sync(
         self,
@@ -86,6 +92,12 @@ class MockEmbeddingBackend(EmbeddingBackend):
 
     def load(self) -> None:
         self._loaded = True
+
+    def unload(self) -> bool:
+        if not self._loaded:
+            return False
+        self._loaded = False
+        return True
 
     def encode_sync(
         self,
@@ -218,10 +230,21 @@ class FlagEmbeddingBgeM3Backend(EmbeddingBackend):
                 devices=resolved_device,
             )
             self._resolved_device = resolved_device
+        except MemoryError as exc:
+            self._model = None
+            raise EmbeddingModelUnavailableError(
+                f"Insufficient RAM loading BGE-M3 '{model_source}' on '{resolved_device}': {exc}"
+            ) from exc
         except Exception as exc:
             raise EmbeddingModelUnavailableError(
                 f"Failed loading BGE-M3 model '{model_source}' on '{resolved_device}': {exc}"
             ) from exc
+
+    def unload(self) -> bool:
+        if self._model is None:
+            return False
+        self._model = None
+        return True
 
     def encode_sync(
         self,
@@ -284,6 +307,7 @@ class BgeM3EmbeddingService(LazyModelService):
         model_path: str | None = None,
         max_batch_size: int = 32,
         backend: EmbeddingBackend | None = None,
+        residency: ModelResidencyCoordinator | None = None,
     ) -> None:
         super().__init__(model_name=model_name, lazy_load=lazy_load)
         self.dimension = dimension
@@ -292,12 +316,30 @@ class BgeM3EmbeddingService(LazyModelService):
         self.model_path = model_path
         self.max_batch_size = max_batch_size
         self._backend = backend
+        self._residency = residency
         self._loading = False
         self._last_error: str | None = None
         self._lock = asyncio.Lock()
+        if self._residency is not None:
+            self._residency.register(self)
+
+    def is_loaded(self) -> bool:
+        return self._backend is not None and self._backend.is_loaded()
+
+    def unload(self) -> bool:
+        if self._backend is None:
+            return False
+        unloaded = self._backend.unload()
+        if unloaded:
+            self._state = ModelLoadState.LAZY_UNLOADED
+        return unloaded
 
     @classmethod
-    def from_settings(cls, settings: WorkerSettings) -> "BgeM3EmbeddingService":
+    def from_settings(
+        cls,
+        settings: WorkerSettings,
+        residency: ModelResidencyCoordinator | None = None,
+    ) -> "BgeM3EmbeddingService":
         """Constructs the embedding service lazily from validated worker settings."""
         provider = settings.embedding_provider
         backend: EmbeddingBackend | None = None
@@ -324,6 +366,7 @@ class BgeM3EmbeddingService(LazyModelService):
             model_path=settings.embedding_model_path,
             max_batch_size=settings.embedding_batch_size,
             backend=backend,
+            residency=residency,
         )
 
     def load(self) -> None:
@@ -416,24 +459,32 @@ class BgeM3EmbeddingService(LazyModelService):
             )
 
         async with self._lock:
-            if self._backend is None or not self._backend.is_loaded():
-                await asyncio.to_thread(self.load)
+            residency_ctx = (
+                self._residency.acquire_for(self) if self._residency is not None else nullcontext()
+            )
+            async with residency_ctx:
+                if self._backend is None or not self._backend.is_loaded():
+                    await asyncio.to_thread(self.load)
 
-            assert self._backend is not None
-            texts = [item.text for item in request.inputs]
+                assert self._backend is not None
+                texts = [item.text for item in request.inputs]
 
-            try:
-                dense_rows, sparse_rows = await asyncio.to_thread(
-                    self._backend.encode_sync,
-                    texts,
-                    return_dense=request.return_dense,
-                    return_sparse=request.return_sparse,
-                )
-            except EmbeddingModelUnavailableError:
-                raise
-            except Exception as exc:
-                logger.exception("BGE-M3 inference failed: %s", type(exc).__name__)
-                raise EmbeddingInferenceError(f"embedding inference failed: {exc}") from exc
+                try:
+                    dense_rows, sparse_rows = await asyncio.to_thread(
+                        self._backend.encode_sync,
+                        texts,
+                        return_dense=request.return_dense,
+                        return_sparse=request.return_sparse,
+                    )
+                except EmbeddingModelUnavailableError:
+                    raise
+                except MemoryError as exc:
+                    raise EmbeddingModelUnavailableError(
+                        f"insufficient memory during BGE-M3 inference: {exc}"
+                    ) from exc
+                except Exception as exc:
+                    logger.exception("BGE-M3 inference failed: %s", type(exc).__name__)
+                    raise EmbeddingInferenceError(f"embedding inference failed: {exc}") from exc
 
         results: list[DenseSparseEmbeddingItem] = []
         for idx, item in enumerate(request.inputs):
