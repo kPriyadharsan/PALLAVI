@@ -6,17 +6,18 @@ use pallavi_application::{
     CreateManualMemoryUseCase, CreateMemoryVersionUseCase, DeleteMemoryUseCase, DependencyProbe,
     EnsureVectorCollectionUseCase, GetIndexingHealthUseCase, GetIngestionHealthUseCase,
     GetMemoryHistoryUseCase, GetMemoryUseCase, IngestMemoryUseCase, ListMemoriesUseCase,
-    ProcessOutboxBatchUseCase, ReindexMemoriesUseCase, SearchMemoriesUseCase, build_token_counter,
+    ProcessOutboxBatchUseCase, ReindexMemoriesUseCase, RescanReviewsUseCase,
+    ReviewManagementUseCase, SearchMemoriesUseCase, build_token_counter,
 };
 use pallavi_infrastructure::{
     AppConfig, HttpAiWorkerClient, PgHealthProbe, PgIdempotencyStore, PgMemoryRepository,
-    PgOutboxRepository, PgTransactionalMemoryStore, QdrantHealthProbe, QdrantVectorStore,
-    connect_pool, connect_pool_lazy, init_tracing, run_migrations,
+    PgMemoryReviewStore, PgOutboxRepository, PgTransactionalMemoryStore, QdrantHealthProbe,
+    QdrantVectorStore, connect_pool, connect_pool_lazy, init_tracing, run_migrations,
 };
 use tokio::net::TcpListener;
 
 use pallavi_api::build_router;
-use pallavi_api::state::{AppState, MemoryServices, SemanticServices};
+use pallavi_api::state::{AppState, MemoryServices, ReviewServices, SemanticServices};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -131,6 +132,7 @@ fn build_app_state(
 ) -> AppState {
     let transactional_store = Arc::new(PgTransactionalMemoryStore::new(pg_pool.clone()));
     let idempotency_store = Arc::new(PgIdempotencyStore::new(pg_pool.clone()));
+    let review_store = Arc::new(PgMemoryReviewStore::new(pg_pool.clone()));
 
     let memory_services = MemoryServices {
         create_manual: Arc::new(CreateManualMemoryUseCase::new(transactional_store.clone())),
@@ -149,7 +151,7 @@ fn build_app_state(
             transactional_store,
         )),
         ingestion_health: Arc::new(GetIngestionHealthUseCase::new(ai_worker.clone())),
-        idempotency: Some(idempotency_store),
+        idempotency: Some(idempotency_store.clone()),
         max_document_bytes: config.ingestion.max_document_bytes,
     };
 
@@ -168,33 +170,24 @@ fn build_app_state(
         ),
     );
     let token_counter = build_token_counter(config.context.target_tokenizer.as_deref());
-    let context_policy = ContextAssemblyPolicy {
-        default_max_memories: config.context.default_max_memories,
-        default_token_budget: config.context.default_token_budget,
-        reserved_system_tokens: config.context.reserved_system_tokens,
-        reserved_query_tokens: config.context.reserved_query_tokens,
-        recency_half_life_days: config.context.recency_half_life_days,
-        weight_relevance: config.context.weight_relevance,
-        weight_importance: config.context.weight_importance,
-        weight_recency: config.context.weight_recency,
-        weight_confidence: config.context.weight_confidence,
-    };
+    let context_policy = build_context_policy(&config.context);
 
+    let analyze_use_case = Arc::new(pallavi_application::AnalyzeMemoryUseCase::new(
+        memory_repo.clone(),
+        search_use_case.clone(),
+    ));
     let semantic_services = SemanticServices {
         search: search_use_case.clone(),
         context: Arc::new(AssembleContextUseCase::new(
-            search_use_case.clone(),
+            search_use_case,
             token_counter,
             context_policy,
             config.indexing.rrf_k,
         )),
-        analyze: Arc::new(pallavi_application::AnalyzeMemoryUseCase::new(
-            memory_repo.clone(),
-            search_use_case,
-        )),
+        analyze: analyze_use_case.clone(),
         reindex: Arc::new(
             ReindexMemoriesUseCase::new(
-                memory_repo,
+                memory_repo.clone(),
                 outbox_repo.clone(),
                 ai_worker.clone(),
                 qdrant_store.clone(),
@@ -213,6 +206,19 @@ fn build_app_state(
             .with_reranker(ai_worker),
         ),
     };
+    let review_manager = Arc::new(ReviewManagementUseCase::new(
+        memory_repo,
+        review_store.clone(),
+    ));
+    let review_services = ReviewServices {
+        manager: review_manager.clone(),
+        rescan: Arc::new(RescanReviewsUseCase::new(
+            review_store,
+            review_manager,
+            analyze_use_case,
+        )),
+        idempotency: Some(idempotency_store),
+    };
 
     let probes: Vec<Arc<dyn DependencyProbe>> = vec![
         Arc::new(PgHealthProbe::new(pg_pool, config.database.connect_timeout)),
@@ -221,6 +227,21 @@ fn build_app_state(
     let readiness_use_case = Arc::new(CheckReadinessUseCase::new(probes));
     AppState::with_memory_services(readiness_use_case, memory_services)
         .with_semantic_services(semantic_services)
+        .with_review_services(review_services)
+}
+
+fn build_context_policy(ctx: &pallavi_infrastructure::ContextConfig) -> ContextAssemblyPolicy {
+    ContextAssemblyPolicy {
+        default_max_memories: ctx.default_max_memories,
+        default_token_budget: ctx.default_token_budget,
+        reserved_system_tokens: ctx.reserved_system_tokens,
+        reserved_query_tokens: ctx.reserved_query_tokens,
+        recency_half_life_days: ctx.recency_half_life_days,
+        weight_relevance: ctx.weight_relevance,
+        weight_importance: ctx.weight_importance,
+        weight_recency: ctx.weight_recency,
+        weight_confidence: ctx.weight_confidence,
+    }
 }
 
 fn spawn_outbox_worker(

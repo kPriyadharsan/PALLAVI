@@ -17,7 +17,7 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::middleware::apply_http_middleware;
 use crate::openapi::ApiDoc;
-use crate::routes::{health, memories, semantic};
+use crate::routes::{health, memories, reviews, semantic};
 use crate::state::AppState;
 
 /// Builds the full versioned Axum router including middleware and OpenAPI/Swagger UI.
@@ -41,10 +41,38 @@ pub fn build_router(
         .route("/memories/search", post(semantic::search_memories))
         .route("/memories/context", post(semantic::assemble_context))
         .route("/memories/analyze", post(semantic::analyze_memory))
+        .route(
+            "/memories/reviews",
+            post(reviews::create_memory_review).get(reviews::list_memory_reviews),
+        )
+        .route(
+            "/memories/reviews/rescan",
+            post(reviews::rescan_stale_reviews),
+        )
+        .route(
+            "/memories/reviews/{review_id}",
+            get(reviews::get_memory_review),
+        )
+        .route(
+            "/memories/reviews/{review_id}/resolve",
+            post(reviews::resolve_memory_review),
+        )
+        .route(
+            "/memories/duplicates",
+            post(reviews::create_duplicate_relationship),
+        )
+        .route(
+            "/memories/duplicates/{relationship_id}/archive",
+            post(reviews::archive_duplicate_relationship),
+        )
         .route("/memories/reindex", post(semantic::reindex_memories))
         .route(
             "/memories/{id}",
             get(memories::get_memory).delete(memories::delete_memory),
+        )
+        .route(
+            "/memories/{id}/relationships",
+            get(reviews::list_memory_relationships),
         )
         .route(
             "/memories/{id}/versions",

@@ -30,6 +30,8 @@ pub struct TestFixtureTracker {
     memory_ids: Vec<Uuid>,
     source_ids: Vec<Uuid>,
     outbox_event_ids: Vec<Uuid>,
+    review_ids: Vec<Uuid>,
+    relationship_ids: Vec<Uuid>,
     idempotency_keys: Vec<(String, String)>,
     qdrant_collections: Vec<(QdrantConfig, String)>,
 }
@@ -45,6 +47,14 @@ impl TestFixtureTracker {
 
     pub fn track_outbox_event(&mut self, id: Uuid) {
         self.outbox_event_ids.push(id);
+    }
+
+    pub fn track_review(&mut self, id: Uuid) {
+        self.review_ids.push(id);
+    }
+
+    pub fn track_relationship(&mut self, id: Uuid) {
+        self.relationship_ids.push(id);
     }
 
     pub fn track_idempotency(&mut self, endpoint: impl Into<String>, key: impl Into<String>) {
@@ -110,6 +120,28 @@ async fn cleanup_tracked_fixtures(pool: &PgPool, tracker: &Arc<Mutex<TestFixture
                 .bind(&snapshot.memory_ids)
                 .execute(pool)
                 .await;
+    }
+
+    if !snapshot.relationship_ids.is_empty() || !snapshot.memory_ids.is_empty() {
+        let _ = sqlx::query(
+            "DELETE FROM memory_relationships \
+             WHERE id = ANY($1) OR canonical_memory_id = ANY($2) OR duplicate_memory_id = ANY($2)",
+        )
+        .bind(&snapshot.relationship_ids)
+        .bind(&snapshot.memory_ids)
+        .execute(pool)
+        .await;
+    }
+
+    if !snapshot.review_ids.is_empty() || !snapshot.memory_ids.is_empty() {
+        let _ = sqlx::query(
+            "DELETE FROM memory_reviews \
+             WHERE id = ANY($1) OR target_memory_id = ANY($2) OR candidate_memory_id = ANY($2) OR pair_low_memory_id = ANY($2) OR pair_high_memory_id = ANY($2)",
+        )
+        .bind(&snapshot.review_ids)
+        .bind(&snapshot.memory_ids)
+        .execute(pool)
+        .await;
     }
 
     if !snapshot.memory_ids.is_empty() {

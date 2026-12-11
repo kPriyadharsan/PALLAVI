@@ -1,5 +1,6 @@
 pub mod idempotency;
 pub mod outbox;
+pub mod reviews;
 
 use std::str::FromStr;
 use std::time::Instant;
@@ -24,9 +25,11 @@ use uuid::Uuid;
 use crate::config::DatabaseConfig;
 use crate::postgres::idempotency::complete_idempotency_tx;
 use crate::postgres::outbox::insert_outbox_event_tx;
+use crate::postgres::reviews::mark_reviews_stale_for_memory_tx;
 
 pub use idempotency::PgIdempotencyStore;
 pub use outbox::PgOutboxRepository;
+pub use reviews::PgMemoryReviewStore;
 
 /// Establishes an eager PostgreSQL connection pool with explicit sizing and timeouts.
 pub async fn connect_pool(config: &DatabaseConfig) -> Result<PgPool, ApplicationError> {
@@ -129,7 +132,7 @@ impl DependencyProbe for PgHealthProbe {
     }
 }
 
-async fn insert_source_tx(
+pub(super) async fn insert_source_tx(
     tx: &mut Transaction<'_, Postgres>,
     source: &MemorySource,
 ) -> Result<(), ApplicationError> {
@@ -174,8 +177,9 @@ macro_rules! memory_select_cols {
          created_at, updated_at"
     };
 }
+pub(super) use memory_select_cols;
 
-async fn insert_memory_tx(
+pub(super) async fn insert_memory_tx(
     tx: &mut Transaction<'_, Postgres>,
     memory: &MemoryRecord,
 ) -> Result<(), ApplicationError> {
@@ -252,6 +256,81 @@ async fn insert_memory_tx(
     Ok(())
 }
 
+pub(super) async fn fetch_memory_for_update_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    memory_id: MemoryId,
+) -> Result<Option<MemoryRecord>, ApplicationError> {
+    let row = sqlx::query(concat!(
+        "SELECT ",
+        memory_select_cols!(),
+        " FROM memories WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(memory_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, memory_id = %memory_id, "failed locking memory record");
+        ApplicationError::Persistence("failed to lock memory record".to_owned())
+    })?;
+    row.as_ref().map(map_memory_row).transpose()
+}
+
+pub(super) async fn mark_memory_superseded_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    superseded_old: &MemoryRecord,
+    new_version_id: MemoryId,
+) -> Result<(), ApplicationError> {
+    sqlx::query(
+        r"
+        UPDATE memories
+        SET
+            lifecycle_status = 'superseded',
+            superseded_at = $2,
+            superseded_by_memory_id = $3,
+            valid_until = $4,
+            supersession_reason = $5,
+            updated_at = $2
+        WHERE id = $1 AND lifecycle_status = 'active'
+        ",
+    )
+    .bind(superseded_old.id.as_uuid())
+    .bind(superseded_old.superseded_at)
+    .bind(new_version_id.as_uuid())
+    .bind(superseded_old.valid_until)
+    .bind(superseded_old.supersession_reason.as_deref())
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, memory_id = %superseded_old.id, "failed marking old version superseded");
+        ApplicationError::Persistence("failed updating superseded memory".to_owned())
+    })?;
+    Ok(())
+}
+
+pub(super) async fn mark_memory_archived_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    archived: &MemoryRecord,
+) -> Result<(), ApplicationError> {
+    sqlx::query(
+        r"
+        UPDATE memories
+        SET
+            lifecycle_status = 'archived',
+            archived_at = $2,
+            updated_at = $2
+        WHERE id = $1
+        ",
+    )
+    .bind(archived.id.as_uuid())
+    .bind(archived.archived_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, memory_id = %archived.id, "failed updating archived status");
+        ApplicationError::Persistence("failed archiving memory record".to_owned())
+    })?;
+    Ok(())
+}
 /// Atomic PostgreSQL unit-of-work store guaranteeing source, memory, and outbox consistency.
 #[derive(Clone)]
 pub struct PgTransactionalMemoryStore {
@@ -344,26 +423,14 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
             ApplicationError::Persistence("failed to start database transaction".to_owned())
         })?;
 
-        let existing_row = sqlx::query(concat!(
-            "SELECT ",
-            memory_select_cols!(),
-            " FROM memories WHERE id = $1 FOR UPDATE"
-        ))
-        .bind(target_memory_id.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|err| {
-                tracing::error!(error = %err, memory_id = %target_memory_id, "failed locking memory for version update");
-                ApplicationError::Persistence("failed to lock memory record".to_owned())
-            })?
+        let mut old_record = fetch_memory_for_update_tx(&mut tx, target_memory_id)
+            .await?
             .ok_or_else(|| {
                 ApplicationError::from(DomainError::NotFound {
                     entity: "memory",
                     id: target_memory_id.to_string(),
                 })
             })?;
-
-        let mut old_record = map_memory_row(&existing_row)?;
         if !old_record.is_active() {
             tx.rollback().await.ok();
             return Err(ApplicationError::from(DomainError::Conflict(format!(
@@ -379,31 +446,7 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
             insert_source_tx(&mut tx, src).await?;
         }
         insert_memory_tx(&mut tx, &new_version).await?;
-
-        sqlx::query(
-            r"
-            UPDATE memories
-            SET
-                lifecycle_status = 'superseded',
-                superseded_at = $2,
-                superseded_by_memory_id = $3,
-                valid_until = $4,
-                supersession_reason = $5,
-                updated_at = $2
-            WHERE id = $1 AND lifecycle_status = 'active'
-            ",
-        )
-        .bind(old_record.id.as_uuid())
-        .bind(old_record.superseded_at)
-        .bind(new_version.id.as_uuid())
-        .bind(old_record.valid_until)
-        .bind(old_record.supersession_reason.as_deref())
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| {
-            tracing::error!(error = %err, memory_id = %old_record.id, "failed marking old version superseded");
-            ApplicationError::Persistence("failed updating superseded memory".to_owned())
-        })?;
+        mark_memory_superseded_tx(&mut tx, &old_record, new_version.id).await?;
 
         let sup_event = OutboxEvent::memory_superseded(
             old_record.id,
@@ -414,6 +457,13 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
         let created_event = OutboxEvent::memory_created(&new_version);
         insert_outbox_event_tx(&mut tx, &sup_event).await?;
         insert_outbox_event_tx(&mut tx, &created_event).await?;
+        mark_reviews_stale_for_memory_tx(
+            &mut tx,
+            old_record.id,
+            None,
+            "target memory was superseded by a newer version",
+        )
+        .await?;
 
         let transition = MemoryVersionTransition {
             superseded_memory: old_record,
@@ -448,24 +498,10 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
             ApplicationError::Persistence("failed to start database transaction".to_owned())
         })?;
 
-        let Some(row) = sqlx::query(concat!(
-            "SELECT ",
-            memory_select_cols!(),
-            " FROM memories WHERE id = $1 FOR UPDATE"
-        ))
-        .bind(memory_id.as_uuid())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|err| {
-                tracing::error!(error = %err, memory_id = %memory_id, "failed locking memory for archive");
-                ApplicationError::Persistence("failed to lock memory record".to_owned())
-            })?
-        else {
+        let Some(mut record) = fetch_memory_for_update_tx(&mut tx, memory_id).await? else {
             tx.rollback().await.ok();
             return Ok(None);
         };
-
-        let mut record = map_memory_row(&row)?;
         if record.lifecycle_status == MemoryLifecycleStatus::Archived {
             tx.commit().await.ok();
             return Ok(Some(MemoryArchiveTransition {
@@ -482,27 +518,17 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
         }
 
         record.archive()?;
-        sqlx::query(
-            r"
-            UPDATE memories
-            SET
-                lifecycle_status = 'archived',
-                archived_at = $2,
-                updated_at = $2
-            WHERE id = $1
-            ",
-        )
-        .bind(record.id.as_uuid())
-        .bind(record.archived_at)
-        .execute(&mut *tx)
-        .await
-        .map_err(|err| {
-            tracing::error!(error = %err, memory_id = %memory_id, "failed updating archived status");
-            ApplicationError::Persistence("failed archiving memory record".to_owned())
-        })?;
+        mark_memory_archived_tx(&mut tx, &record).await?;
 
         let event = OutboxEvent::memory_archived(record.id, record.source_id);
         insert_outbox_event_tx(&mut tx, &event).await?;
+        mark_reviews_stale_for_memory_tx(
+            &mut tx,
+            record.id,
+            None,
+            "underlying memory was archived",
+        )
+        .await?;
 
         tx.commit().await.map_err(|err| {
             tracing::error!(error = %err, memory_id = %memory_id, "failed committing archive transaction");
@@ -525,6 +551,14 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
             tracing::error!(error = %err, "failed beginning delete transaction");
             ApplicationError::Persistence("failed to start database transaction".to_owned())
         })?;
+
+        mark_reviews_stale_for_memory_tx(
+            &mut tx,
+            memory_id,
+            None,
+            "underlying memory was explicitly deleted",
+        )
+        .await?;
 
         let result = sqlx::query("DELETE FROM memories WHERE id = $1")
             .bind(memory_id.as_uuid())
@@ -878,7 +912,7 @@ impl MemorySourceRepository for PgMemorySourceRepository {
     }
 }
 
-fn map_memory_row(row: &PgRow) -> Result<MemoryRecord, ApplicationError> {
+pub(super) fn map_memory_row(row: &PgRow) -> Result<MemoryRecord, ApplicationError> {
     let id: Uuid = row
         .try_get("id")
         .map_err(|err| ApplicationError::Persistence(format!("invalid id column: {err}")))?;

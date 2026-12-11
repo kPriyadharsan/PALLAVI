@@ -297,7 +297,7 @@ fn require_memory_services(state: &AppState) -> Result<&MemoryServices, ApiError
         .ok_or_else(ApiError::internal)
 }
 
-fn parse_uuid_param(raw: &str) -> Result<Uuid, ApiError> {
+pub(crate) fn parse_uuid_param(raw: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw.trim()).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -329,7 +329,7 @@ fn extract_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiErr
     Ok(Some(trimmed.to_owned()))
 }
 
-fn hash_request_payload<T: Serialize>(payload: &T) -> Result<String, ApiError> {
+pub(crate) fn hash_request_payload<T: Serialize>(payload: &T) -> Result<String, ApiError> {
     let serialized = serde_json::to_vec(payload).map_err(|_| ApiError::internal())?;
     Ok(sha256_hex(&serialized))
 }
@@ -380,15 +380,15 @@ fn decode_ingest_document(
     })
 }
 
-fn serialize_exact_json<T: Serialize>(payload: &T) -> Result<Value, ApplicationError> {
+pub(crate) fn serialize_exact_json<T: Serialize>(payload: &T) -> Result<Value, ApplicationError> {
     let text = serde_json::to_string(payload)
         .map_err(|_| ApplicationError::Configuration("failed serializing response".to_owned()))?;
     serde_json::from_str(&text)
         .map_err(|_| ApplicationError::Configuration("failed parsing cached response".to_owned()))
 }
 
-async fn acquire_idempotency_or_replay(
-    services: &MemoryServices,
+pub(crate) async fn acquire_idempotency_for_store(
+    idem_store: Option<&std::sync::Arc<dyn pallavi_application::IdempotencyStore>>,
     headers: &HeaderMap,
     endpoint: &str,
     request_hash: &str,
@@ -396,7 +396,7 @@ async fn acquire_idempotency_or_replay(
     let Some(key) = extract_idempotency_key(headers)? else {
         return Ok(Ok(None));
     };
-    let Some(idem_store) = &services.idempotency else {
+    let Some(idem_store) = idem_store else {
         return Ok(Ok(None));
     };
 
@@ -420,6 +420,21 @@ async fn acquire_idempotency_or_replay(
             Ok(Err((status, Json(response_body)).into_response()))
         }
     }
+}
+
+async fn acquire_idempotency_or_replay(
+    services: &MemoryServices,
+    headers: &HeaderMap,
+    endpoint: &str,
+    request_hash: &str,
+) -> Result<Result<Option<IdempotencyLease>, Response>, ApiError> {
+    acquire_idempotency_for_store(
+        services.idempotency.as_ref(),
+        headers,
+        endpoint,
+        request_hash,
+    )
+    .await
 }
 
 /// Creates a memory manually without requiring an AI extraction provider.

@@ -1,11 +1,13 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::candidate::normalize_dedup_key;
+use crate::error::DomainError;
 use crate::memory::{MemoryId, MemoryLifecycleStatus, MemoryRecord, MemoryType};
 
 /// Conservative relationship classification produced when comparing two stored memories.
@@ -57,6 +59,26 @@ impl MemoryComparisonClassification {
     }
 }
 
+impl FromStr for MemoryComparisonClassification {
+    type Err = DomainError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "exact_duplicate" => Ok(Self::ExactDuplicate),
+            "semantic_duplicate" => Ok(Self::SemanticDuplicate),
+            "potential_duplicate" => Ok(Self::PotentialDuplicate),
+            "potential_conflict" => Ok(Self::PotentialConflict),
+            "historical_change" => Ok(Self::HistoricalChange),
+            "related_information" => Ok(Self::RelatedInformation),
+            "insufficient_evidence" => Ok(Self::InsufficientEvidence),
+            "unrelated" => Ok(Self::Unrelated),
+            other => Err(DomainError::Validation(format!(
+                "unsupported comparison classification '{other}'"
+            ))),
+        }
+    }
+}
+
 /// Qualitative confidence reflecting actual deterministic and temporal evidence available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -76,6 +98,22 @@ impl AnalysisConfidence {
             Self::Medium => "medium",
             Self::Low => "low",
             Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+impl FromStr for AnalysisConfidence {
+    type Err = DomainError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "high" => Ok(Self::High),
+            "medium" => Ok(Self::Medium),
+            "low" => Ok(Self::Low),
+            "uncertain" => Ok(Self::Uncertain),
+            other => Err(DomainError::Validation(format!(
+                "unsupported analysis confidence '{other}'"
+            ))),
         }
     }
 }
@@ -107,6 +145,24 @@ impl TemporalRelationship {
     }
 }
 
+impl FromStr for TemporalRelationship {
+    type Err = DomainError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "same_period" => Ok(Self::SamePeriod),
+            "overlapping_periods" => Ok(Self::OverlappingPeriods),
+            "disjoint_periods" => Ok(Self::DisjointPeriods),
+            "lineage_superseded" => Ok(Self::LineageSuperseded),
+            "historical_archived" => Ok(Self::HistoricalArchived),
+            "unknown" => Ok(Self::Unknown),
+            other => Err(DomainError::Validation(format!(
+                "unsupported temporal relationship '{other}'"
+            ))),
+        }
+    }
+}
+
 /// Non-destructive follow-up suggestion surfaced for human or future agent review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -132,6 +188,25 @@ impl RecommendedReviewAction {
             Self::Review => "review",
             Self::Dismiss => "dismiss",
             Self::NoAction => "no_action",
+        }
+    }
+}
+
+impl FromStr for RecommendedReviewAction {
+    type Err = DomainError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "confirm_duplicate" => Ok(Self::ConfirmDuplicate),
+            "create_new_version" => Ok(Self::CreateNewVersion),
+            "preserve_both" => Ok(Self::PreserveBoth),
+            "archive_candidate" => Ok(Self::ArchiveCandidate),
+            "review" => Ok(Self::Review),
+            "dismiss" => Ok(Self::Dismiss),
+            "no_action" => Ok(Self::NoAction),
+            other => Err(DomainError::Validation(format!(
+                "unsupported recommended action '{other}'"
+            ))),
         }
     }
 }

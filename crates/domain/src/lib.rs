@@ -9,6 +9,7 @@ pub mod document;
 pub mod error;
 pub mod memory;
 pub mod outbox;
+pub mod review;
 pub mod source;
 pub mod validation;
 
@@ -33,5 +34,11 @@ pub use memory::{
     MemoryType, NewMemoryRecord, NewVersionInput,
 };
 pub use outbox::{OutboxAggregateType, OutboxEvent, OutboxEventId, OutboxEventType, OutboxStatus};
+pub use review::{
+    MemoryRelationship, MemoryRelationshipId, MemoryRelationshipType, MemoryReview,
+    MemoryReviewDecision, MemoryReviewId, MemoryReviewStatus, OrderedMemoryPair, ReviewActor,
+    ReviewActorKind, ReviewAuditEventKind, ReviewDecisionEvent, compute_memory_fingerprint,
+    normalize_optional_reason,
+};
 pub use source::{MemorySource, MemorySourceId, NewMemorySource, SourceKind};
 pub use validation::validate_collection_name;

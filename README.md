@@ -5,7 +5,7 @@
 > **Repository:** <https://github.com/kPriyadharsan/PALLAVI>  
 > **Current Phase:** Milestones 01–05.1 (Foundation, Ingestion, Crash Recovery, Semantic Retrieval, Reranking, Context Assembly & Temporal Lifecycle)  
 > **Architecture Reference:** [docs/architecture.md](docs/architecture.md)  
-> **Guides:** [Semantic Memory](docs/semantic_memory.md) | [Reranking](docs/reranking.md) | [Context Assembly](docs/context_assembly.md) | [Lifecycle & Versioning](docs/lifecycle_versioning.md) | [Deduplication](docs/memory_deduplication.md) | [Conflict Detection](docs/memory_conflict_detection.md)
+> **Guides:** [Semantic Memory](docs/semantic_memory.md) | [Reranking](docs/reranking.md) | [Context Assembly](docs/context_assembly.md) | [Lifecycle & Versioning](docs/lifecycle_versioning.md) | [Deduplication](docs/memory_deduplication.md) | [Conflict Detection](docs/memory_conflict_detection.md) | [Review Workflow](docs/memory_review_workflow.md) | [Consolidation Policy](docs/memory_consolidation_policy.md)
 
 ---
 
@@ -322,6 +322,7 @@ $analyzeBody = @{
     candidate_limit    = 10
     include_historical = $true
     enable_reranking   = $false
+    persist_reviews    = $false
 } | ConvertTo-Json
 
 Invoke-RestMethod `
@@ -329,6 +330,29 @@ Invoke-RestMethod `
     -Uri "http://127.0.0.1:8080/api/v1/memories/analyze" `
     -ContentType "application/json" `
     -Body $analyzeBody | ConvertTo-Json -Depth 6
+```
+
+---
+
+## Persistent Memory Reviews & Controlled Consolidation (Milestone 05.3)
+
+- **Auditable Review Lifecycle**: Record detected duplicate/conflict pairs (`POST /api/v1/memories/reviews` or `/memories/analyze` with `persist_reviews: true`), inspect pending items and append-only audit logs (`GET /api/v1/memories/reviews/{review_id}`), explicitly confirm duplicates, dismiss with reason, preserve compatible facts, create temporal versions, or run bounded stale-review rescans (`POST /api/v1/memories/reviews/rescan`). See [`docs/memory_review_workflow.md`](docs/memory_review_workflow.md) and [`docs/memory_consolidation_policy.md`](docs/memory_consolidation_policy.md).
+
+```powershell
+# 1. Confirm a duplicate relationship (preserves both active memories; never auto-archives)
+Invoke-RestMethod `
+    -Method Post `
+    -Uri "http://127.0.0.1:8080/api/v1/memories/reviews/<review-uuid>/resolve" `
+    -Headers @{ "Idempotency-Key" = "confirm-dup-001" } `
+    -ContentType "application/json" `
+    -Body (@{ decision = "confirmed_duplicate"; canonical_memory_id = "<canonical-uuid>"; reason = "Same preference" } | ConvertTo-Json)
+
+# 2. Explicitly archive a confirmed redundant duplicate via its relationship UUID
+Invoke-RestMethod `
+    -Method Post `
+    -Uri "http://127.0.0.1:8080/api/v1/memories/duplicates/<relationship-uuid>/archive" `
+    -ContentType "application/json" `
+    -Body (@{ reason = "Redundant after canonical review" } | ConvertTo-Json)
 ```
 
 ---
@@ -378,6 +402,9 @@ cargo test -p pallavi-infrastructure --test lifecycle_versioning -- --ignored
 # 8. Live M05.2 duplicate & conflict detection tests (isolated DB + ephemeral Qdrant; includes optional real BGE-M3 suite)
 cargo test -p pallavi-infrastructure --test duplicate_conflict_detection isolated_duplicate_and_conflict_detection_across_postgres_and_qdrant -- --ignored
 cargo test -p pallavi-infrastructure --test duplicate_conflict_detection real_bge_m3_duplicate_and_conflict_analysis_end_to_end -- --ignored --nocapture
+
+# 9. Live M05.3 persistent review, audit log, duplicate relationship & controlled archival suite (isolated DB + ephemeral pallavi_it_m053_* collection)
+cargo test -p pallavi-infrastructure --test review_consolidation -- --ignored
 ```
 
 To run all unit + isolated integration checks together:

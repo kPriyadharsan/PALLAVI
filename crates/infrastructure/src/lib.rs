@@ -17,9 +17,9 @@ pub use config::{
     validate_test_database_identity,
 };
 pub use postgres::{
-    PgHealthProbe, PgIdempotencyStore, PgMemoryRepository, PgMemorySourceRepository,
-    PgOutboxRepository, PgTransactionalMemoryStore, connect_pool, connect_pool_lazy,
-    run_migrations,
+    PgHealthProbe, PgIdempotencyStore, PgMemoryRepository, PgMemoryReviewStore,
+    PgMemorySourceRepository, PgOutboxRepository, PgTransactionalMemoryStore, connect_pool,
+    connect_pool_lazy, run_migrations,
 };
 pub use qdrant::{QdrantHealthProbe, QdrantVectorStore};
 pub use sqlx::PgPool;

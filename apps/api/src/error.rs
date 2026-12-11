@@ -49,6 +49,12 @@ impl ApiError {
     }
 }
 
+impl From<DomainError> for ApiError {
+    fn from(err: DomainError) -> Self {
+        Self::from(ApplicationError::from(err))
+    }
+}
+
 impl From<ApplicationError> for ApiError {
     fn from(err: ApplicationError) -> Self {
         match err {

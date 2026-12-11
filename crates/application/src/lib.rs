@@ -9,6 +9,7 @@ pub mod error;
 pub mod indexing;
 pub mod ports;
 pub mod retrieval;
+pub mod reviews;
 pub mod use_cases;
 
 pub use analysis::{
@@ -43,6 +44,17 @@ pub use ports::{
 pub use retrieval::{
     FusedRankCandidate, RankedMemoryHit, SearchMemoriesInput, SearchMemoriesResult,
     SearchMemoriesUseCase, fuse_reciprocal_rank,
+};
+pub use reviews::{
+    ArchiveDuplicateOutcomeFormatter, ArchiveDuplicateRelationshipCommand,
+    ArchiveDuplicateRelationshipOutcome, CreateDuplicateRelationshipCommand,
+    CreateMemoryReviewCommand, CreateMemoryReviewDisposition, CreateMemoryReviewOutcome,
+    CreateReviewForPairInput, DeferredArchiveDuplicateIdempotency, DeferredRelationshipIdempotency,
+    DeferredReviewIdempotency, ListReviewsQuery, MemoryRelationshipsSummary, MemoryReviewDetail,
+    MemoryReviewPage, MemoryReviewStore, PreparedReviewVersionInput,
+    RelationshipIdempotencyFormatter, RescanReviewsInput, RescanReviewsReport,
+    RescanReviewsUseCase, ResolveMemoryReviewCommand, ResolveMemoryReviewOutcome,
+    ReviewIdempotencyFormatter, ReviewManagementUseCase, ReviewVersionResolutionSpec,
 };
 pub use use_cases::{
     ArchiveMemoryResult, ArchiveMemoryUseCase, CheckReadinessUseCase, CreateManualMemoryInput,

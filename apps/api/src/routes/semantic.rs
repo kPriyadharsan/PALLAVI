@@ -7,13 +7,14 @@ use chrono::{DateTime, Utc};
 use pallavi_application::{
     AnalyzeMemoryInput, AssembleContextInput, ReindexMode, SearchMemoriesInput, TokenCountMethod,
 };
-use pallavi_domain::MemoryType;
+use pallavi_domain::{MemoryType, ReviewActor};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::routes::memories::MemoryDto;
+use crate::routes::reviews::MemoryReviewDto;
 use crate::state::{AppState, SemanticServices};
 
 /// Request payload for `POST /api/v1/memories/search`.
@@ -156,6 +157,9 @@ pub struct AnalyzeMemoryHttpRequest {
     pub include_historical: Option<bool>,
     #[schema(example = false)]
     pub enable_reranking: Option<bool>,
+    #[schema(example = false)]
+    pub persist_reviews: Option<bool>,
+    pub reviewer_label: Option<String>,
 }
 
 /// Retrieval scores associated with an analyzed candidate memory.
@@ -215,7 +219,15 @@ pub struct AnalysisClassificationSummaryHttpDto {
     pub unrelated: usize,
 }
 
-/// Read-only duplicate, conflict, and temporal comparison response.
+/// Summary of one review record created or deduplicated during `analyze` persistence.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PersistedReviewSummaryHttpDto {
+    pub disposition: String,
+    pub persisted: bool,
+    pub review: MemoryReviewDto,
+}
+
+/// Duplicate, conflict, and temporal comparison response (with optional persisted review references).
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AnalyzeMemoryHttpResponse {
     pub memory_id: Uuid,
@@ -236,6 +248,7 @@ pub struct AnalyzeMemoryHttpResponse {
     pub review_only: bool,
     pub summary: AnalysisClassificationSummaryHttpDto,
     pub analysis: Vec<MemoryPairAnalysisHttpDto>,
+    pub persisted_reviews: Vec<PersistedReviewSummaryHttpDto>,
 }
 
 /// Request payload for `POST /api/v1/memories/reindex`.
@@ -543,6 +556,15 @@ pub async fn analyze_memory(
     Json(body): Json<AnalyzeMemoryHttpRequest>,
 ) -> Result<(StatusCode, Json<AnalyzeMemoryHttpResponse>), ApiError> {
     let services = require_semantic_services(&state)?;
+    let persist_reviews = body.persist_reviews.unwrap_or(false);
+    let actor = if persist_reviews {
+        Some(ReviewActor::local_dev_reviewer(
+            body.reviewer_label.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
     let result = services
         .analyze
         .execute(AnalyzeMemoryInput {
@@ -553,8 +575,85 @@ pub async fn analyze_memory(
         })
         .await?;
 
-    let analysis = result
-        .analysis
+    let persisted_reviews = persist_analysis_reviews_if_requested(&state, actor, &result).await?;
+    let analysis = map_pair_analyses(result.analysis);
+
+    Ok((
+        StatusCode::OK,
+        Json(AnalyzeMemoryHttpResponse {
+            memory_id: result.memory_id.as_uuid(),
+            target_lifecycle_status: result.target_lifecycle_status.as_str().to_owned(),
+            target_lineage_id: result.target_lineage_id.as_uuid(),
+            target_version: result.target_version,
+            target_memory_type: result.target_memory_type.as_str().to_owned(),
+            include_historical: result.include_historical,
+            candidate_limit: result.candidate_limit,
+            retrieval_method: result.retrieval_method,
+            ranking_source: result.ranking_source,
+            fallback_reason: result.fallback_reason,
+            rerank_model: result.rerank_model,
+            rerank_model_revision: result.rerank_model_revision,
+            collection: result.collection,
+            latency_ms: result.latency_ms,
+            total_candidates_evaluated: result.total_candidates_evaluated,
+            review_only: true,
+            summary: AnalysisClassificationSummaryHttpDto {
+                exact_duplicates: result.summary.exact_duplicates,
+                semantic_duplicates: result.summary.semantic_duplicates,
+                potential_duplicates: result.summary.potential_duplicates,
+                potential_conflicts: result.summary.potential_conflicts,
+                historical_changes: result.summary.historical_changes,
+                related_information: result.summary.related_information,
+                insufficient_evidence: result.summary.insufficient_evidence,
+                unrelated: result.summary.unrelated,
+            },
+            analysis,
+            persisted_reviews,
+        }),
+    ))
+}
+
+async fn persist_analysis_reviews_if_requested(
+    state: &AppState,
+    actor: Option<ReviewActor>,
+    result: &pallavi_application::AnalyzeMemoryResult,
+) -> Result<Vec<PersistedReviewSummaryHttpDto>, ApiError> {
+    let Some(actor) = actor else {
+        return Ok(Vec::new());
+    };
+    let review_services = state
+        .review_services
+        .as_ref()
+        .ok_or_else(ApiError::internal)?;
+    let outcomes = review_services
+        .manager
+        .persist_analysis_pairs(result.memory_id, &result.analysis, actor)
+        .await?;
+    Ok(outcomes
+        .into_iter()
+        .map(|o| {
+            let (disposition, persisted) = match o.disposition {
+                pallavi_application::CreateMemoryReviewDisposition::Created => ("created", true),
+                pallavi_application::CreateMemoryReviewDisposition::ExistingPending => {
+                    ("existing_pending", false)
+                }
+                pallavi_application::CreateMemoryReviewDisposition::SuppressedByDismissal => {
+                    ("suppressed_by_dismissal", false)
+                }
+            };
+            PersistedReviewSummaryHttpDto {
+                disposition: disposition.to_owned(),
+                persisted,
+                review: MemoryReviewDto::from(&o.review),
+            }
+        })
+        .collect())
+}
+
+fn map_pair_analyses(
+    items: Vec<pallavi_domain::MemoryPairAnalysis>,
+) -> Vec<MemoryPairAnalysisHttpDto> {
+    items
         .into_iter()
         .map(|item| MemoryPairAnalysisHttpDto {
             candidate_memory_id: item.candidate_memory_id.as_uuid(),
@@ -595,40 +694,7 @@ pub async fn analyze_memory(
                 })
                 .collect(),
         })
-        .collect();
-
-    Ok((
-        StatusCode::OK,
-        Json(AnalyzeMemoryHttpResponse {
-            memory_id: result.memory_id.as_uuid(),
-            target_lifecycle_status: result.target_lifecycle_status.as_str().to_owned(),
-            target_lineage_id: result.target_lineage_id.as_uuid(),
-            target_version: result.target_version,
-            target_memory_type: result.target_memory_type.as_str().to_owned(),
-            include_historical: result.include_historical,
-            candidate_limit: result.candidate_limit,
-            retrieval_method: result.retrieval_method,
-            ranking_source: result.ranking_source,
-            fallback_reason: result.fallback_reason,
-            rerank_model: result.rerank_model,
-            rerank_model_revision: result.rerank_model_revision,
-            collection: result.collection,
-            latency_ms: result.latency_ms,
-            total_candidates_evaluated: result.total_candidates_evaluated,
-            review_only: true,
-            summary: AnalysisClassificationSummaryHttpDto {
-                exact_duplicates: result.summary.exact_duplicates,
-                semantic_duplicates: result.summary.semantic_duplicates,
-                potential_duplicates: result.summary.potential_duplicates,
-                potential_conflicts: result.summary.potential_conflicts,
-                historical_changes: result.summary.historical_changes,
-                related_information: result.summary.related_information,
-                insufficient_evidence: result.summary.insufficient_evidence,
-                unrelated: result.summary.unrelated,
-            },
-            analysis,
-        }),
-    ))
+        .collect()
 }
 
 /// Rebuilds or catches up Qdrant vectors from authoritative PostgreSQL memory records.

@@ -1,3 +1,4 @@
 pub mod health;
 pub mod memories;
+pub mod reviews;
 pub mod semantic;
