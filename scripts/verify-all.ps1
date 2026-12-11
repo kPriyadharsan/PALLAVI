@@ -1,4 +1,9 @@
 # PALLAVI - Verification Script (Windows PowerShell)
+param(
+    [switch]$IncludeIntegrationTests,
+    [switch]$IncludeRealModelTest
+)
+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -17,5 +22,14 @@ $pythonExe = if (Test-Path ".\.venv\Scripts\python.exe") { ".\.venv\Scripts\pyth
 
 Write-Host "[5/5] Running Python tests..."
 & $pythonExe -m pytest -v
+
+if ($IncludeIntegrationTests) {
+    Write-Host "[6/6] Running isolated PostgreSQL & Qdrant integration tests (requires PALLAVI_TEST_DATABASE_URL)..."
+    cargo test -p pallavi-infrastructure --test postgres_ingestion -- --ignored
+    cargo test -p pallavi-infrastructure --test qdrant_semantic -- --ignored
+    if ($IncludeRealModelTest) {
+        cargo test -p pallavi-infrastructure --test real_bge_m3 -- --ignored
+    }
+}
 
 Write-Host "[PALLAVI] All verification checks passed."

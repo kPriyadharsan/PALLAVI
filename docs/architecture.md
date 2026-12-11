@@ -105,3 +105,9 @@ PostgreSQL TX: memory + outbox_events (memory.created)
 
 - Python `GET /api/v1/embeddings/health` reports: `unconfigured`, `not_installed`, `not_downloaded`, `loading`, `ready`, `lazy_unloaded`, or `error` (never auto-downloading weights or returning fake vectors).
 - Rust `GET /api/v1/indexing/health` combines Python worker reachability, embedding model state, Qdrant collection readiness, and PostgreSQL outbox queue/dead-letter counts (`degraded` vs `operational` vs `uninitialized` / `unavailable`).
+
+### 5. Integration Test Isolation (Milestone 03.1)
+
+- Live PostgreSQL, Qdrant, and BGE-M3 integration tests (`postgres_ingestion`, `qdrant_semantic`, `real_bge_m3`) strictly require `PALLAVI_TEST_DATABASE_URL` and **never** fall back to dev `DATABASE_URL` or `POSTGRES_DB`.
+- `AppConfig::test_database_from_env()` and runtime `SELECT current_database()` identity checks refuse execution against `pallavi_memory`, `sallavi_memory`, `postgres`, `template0`, `template1`, any configured dev DB name, or any database name lacking `"test"`.
+- Outbox-mutating test runs synchronize cleanly via a dedicated PostgreSQL session advisory lock on `PALLAVI_TEST_DATABASE_URL`, isolate Qdrant using ephemeral `pallavi_it_*` / `pallavi_real_bge_*` collections, and deterministically clean up tracked test rows and ephemeral Qdrant collections even on failure.

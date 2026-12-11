@@ -1,14 +1,18 @@
 //! Live PostgreSQL + Qdrant semantic indexing, hybrid RRF search, reindex,
 //! and deletion integration tests for Milestone 03.
 //!
+//! Strictly isolated to `PALLAVI_TEST_DATABASE_URL` and an ephemeral `pallavi_it_*` Qdrant collection.
 //! Marked `#[ignore]` so offline unit suites run cleanly without Docker.
-//! Run against live Docker PostgreSQL + Qdrant via:
+//! Run via:
 //! `cargo test -p pallavi-infrastructure --test qdrant_semantic -- --ignored`
+
+mod common;
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use common::{IsolatedTestContext, TestFixtureTracker, run_isolated_infra_test};
 use pallavi_application::{
     ApplicationError, DenseSparseEmbedding, EmbeddingBatchResult, EmbeddingHealth, EmbeddingInput,
     EmbeddingProvider, OutboxRepository, ProcessOutboxBatchUseCase, ReindexMemoriesUseCase,
@@ -19,20 +23,19 @@ use pallavi_domain::{
     MemoryId, MemoryRecord, MemoryType, NewMemoryRecord, OutboxEvent, OutboxStatus,
 };
 use pallavi_infrastructure::{
-    AppConfig, PgMemoryRepository, PgOutboxRepository, PgTransactionalMemoryStore,
-    QdrantVectorStore, connect_pool, run_migrations,
+    PgMemoryRepository, PgOutboxRepository, PgTransactionalMemoryStore, QdrantVectorStore,
 };
 use serde_json::json;
+use tokio::sync::Mutex;
 
 /// Deterministic 1024-dim dense + sparse embedding provider for verifying real
-/// PostgreSQL + Qdrant roundtrips when `BAAI/bge-m3` weights are not installed.
+/// PostgreSQL + Qdrant roundtrips when `BAAI/bge-m3` weights are not loaded in unit-mock mode.
 struct DeterministicBgeShapeEmbedder;
 
 impl DeterministicBgeShapeEmbedder {
     fn encode(text: &str) -> (Vec<f32>, SparseVectorData) {
         let lower = text.to_ascii_lowercase();
         let mut dense = vec![0.0_f32; 1024];
-        // Semantic topic buckets so paraphrased queries ("rust vector memory" vs "qdrant storage") match.
         if lower.contains("rust") || lower.contains("systems") || lower.contains("axum") {
             dense[0] += 1.0;
         }
@@ -115,98 +118,102 @@ impl EmbeddingProvider for DeterministicBgeShapeEmbedder {
 }
 
 #[tokio::test]
-#[ignore = "requires live PostgreSQL and Qdrant instances"]
+#[ignore = "requires dedicated live PostgreSQL test DB (PALLAVI_TEST_DATABASE_URL) and Qdrant"]
 async fn outbox_indexes_searches_deduplicates_reindexes_and_deletes_across_postgres_and_qdrant() {
-    let mut config = AppConfig::from_env().expect("DATABASE_URL / POSTGRES_* must be set in .env");
-    pallavi_infrastructure::init_tracing(config.log_format);
-    let test_collection = format!("pallavi_it_{}", uuid::Uuid::new_v4().simple());
-    config.qdrant.collection_spec = VectorCollectionSpec {
-        collection_name: test_collection.clone(),
-        dense_vector_name: "dense".to_owned(),
-        dense_dimension: 1024,
-        distance: VectorDistanceMetric::Cosine,
-        sparse_vector_name: "sparse".to_owned(),
-        on_disk_payload: true,
-        sparse_use_idf: false,
-    };
+    run_isolated_infra_test(|ctx: IsolatedTestContext, mut infra| async move {
+        pallavi_infrastructure::init_tracing(infra.log_format);
+        let test_collection = format!("pallavi_it_{}", uuid::Uuid::new_v4().simple());
+        infra.qdrant.collection_spec = VectorCollectionSpec {
+            collection_name: test_collection.clone(),
+            dense_vector_name: "dense".to_owned(),
+            dense_dimension: 1024,
+            distance: VectorDistanceMetric::Cosine,
+            sparse_vector_name: "sparse".to_owned(),
+            on_disk_payload: true,
+            sparse_use_idf: false,
+        };
+        ctx.tracker
+            .lock()
+            .await
+            .track_qdrant_collection(infra.qdrant.clone(), test_collection);
 
-    let pool = connect_pool(&config.database)
-        .await
-        .expect("Postgres reachable");
-    run_migrations(&pool).await.expect("migrations succeed");
+        let memory_repo = Arc::new(ctx.memory_repo);
+        let outbox_repo = Arc::new(ctx.outbox_repo);
+        let tx_store = Arc::new(ctx.tx_store);
+        let qdrant =
+            Arc::new(QdrantVectorStore::from_config(&infra.qdrant).expect("Qdrant client"));
+        let embedder = Arc::new(DeterministicBgeShapeEmbedder);
 
-    let memory_repo = Arc::new(PgMemoryRepository::new(pool.clone()));
-    let outbox_repo = Arc::new(PgOutboxRepository::new(pool.clone()));
-    let tx_store = Arc::new(PgTransactionalMemoryStore::new(pool));
-    let qdrant = Arc::new(QdrantVectorStore::from_config(&config.qdrant).expect("Qdrant client"));
-    let embedder = Arc::new(DeterministicBgeShapeEmbedder);
+        let mem = create_and_index_sample_memory(
+            &tx_store,
+            &outbox_repo,
+            &memory_repo,
+            &qdrant,
+            &embedder,
+            &infra.qdrant.collection_spec,
+            &ctx.tracker,
+        )
+        .await;
 
-    let mem = create_and_index_sample_memory(
-        &tx_store,
-        &outbox_repo,
-        &memory_repo,
-        &qdrant,
-        &embedder,
-        &config.qdrant.collection_spec,
-    )
+        let search = SearchMemoriesUseCase::new(
+            embedder.clone(),
+            qdrant.clone(),
+            memory_repo.clone(),
+            infra.qdrant.collection_spec.clone(),
+            60,
+        );
+        let hit1 = search
+            .execute(SearchMemoriesInput {
+                query: "vector database storage".to_owned(),
+                limit: 5,
+                memory_type: Some(MemoryType::Fact),
+                source: Some("manual".to_owned()),
+                tags: vec!["qdrant".to_owned()],
+            })
+            .await
+            .unwrap();
+        assert!(hit1.results.iter().any(|r| r.memory.id == mem.id));
+
+        let hit2 = search
+            .execute(SearchMemoriesInput {
+                query: "authoritative systems database".to_owned(),
+                limit: 5,
+                memory_type: None,
+                source: None,
+                tags: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(hit2.results.iter().any(|r| r.memory.id == mem.id));
+
+        delete_and_verify_excluded(
+            &tx_store,
+            &outbox_repo,
+            &memory_repo,
+            &qdrant,
+            &embedder,
+            &infra.qdrant.collection_spec,
+            &search,
+            &mem,
+            &ctx.tracker,
+        )
+        .await;
+
+        let reindex = ReindexMemoriesUseCase::new(
+            memory_repo,
+            outbox_repo,
+            embedder,
+            qdrant,
+            infra.qdrant.collection_spec,
+            50,
+        );
+        let reindex_report = reindex
+            .execute(ReindexMode::MissingOnly, false)
+            .await
+            .unwrap();
+        assert_eq!(reindex_report.failed, 0);
+    })
     .await;
-
-    let search = SearchMemoriesUseCase::new(
-        embedder.clone(),
-        qdrant.clone(),
-        memory_repo.clone(),
-        config.qdrant.collection_spec.clone(),
-        60,
-    );
-    let hit1 = search
-        .execute(SearchMemoriesInput {
-            query: "vector database storage".to_owned(),
-            limit: 5,
-            memory_type: Some(MemoryType::Fact),
-            source: Some("manual".to_owned()),
-            tags: vec!["qdrant".to_owned()],
-        })
-        .await
-        .unwrap();
-    assert!(hit1.results.iter().any(|r| r.memory.id == mem.id));
-
-    let hit2 = search
-        .execute(SearchMemoriesInput {
-            query: "authoritative systems database".to_owned(),
-            limit: 5,
-            memory_type: None,
-            source: None,
-            tags: vec![],
-        })
-        .await
-        .unwrap();
-    assert!(hit2.results.iter().any(|r| r.memory.id == mem.id));
-
-    delete_and_verify_excluded(
-        &tx_store,
-        &outbox_repo,
-        &memory_repo,
-        &qdrant,
-        &embedder,
-        &config.qdrant.collection_spec,
-        &search,
-        &mem,
-    )
-    .await;
-
-    let reindex = ReindexMemoriesUseCase::new(
-        memory_repo,
-        outbox_repo,
-        embedder,
-        qdrant,
-        config.qdrant.collection_spec,
-        50,
-    );
-    let reindex_report = reindex
-        .execute(ReindexMode::MissingOnly, false)
-        .await
-        .unwrap();
-    assert_eq!(reindex_report.failed, 0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -219,8 +226,10 @@ async fn delete_and_verify_excluded(
     spec: &VectorCollectionSpec,
     search: &SearchMemoriesUseCase,
     mem: &MemoryRecord,
+    tracker: &Arc<Mutex<TestFixtureTracker>>,
 ) {
     let del_ev = OutboxEvent::memory_deleted(mem.id, mem.source_id);
+    tracker.lock().await.track_outbox_event(del_ev.id.as_uuid());
     assert!(
         tx_store
             .delete_memory_with_event(mem.id, &del_ev)
@@ -260,6 +269,7 @@ async fn create_and_index_sample_memory(
     qdrant: &Arc<QdrantVectorStore>,
     embedder: &Arc<DeterministicBgeShapeEmbedder>,
     spec: &VectorCollectionSpec,
+    tracker: &Arc<Mutex<TestFixtureTracker>>,
 ) -> MemoryRecord {
     let mem = MemoryRecord::new(NewMemoryRecord {
         memory_type: MemoryType::Fact,
@@ -273,6 +283,11 @@ async fn create_and_index_sample_memory(
     })
     .unwrap();
     let created_ev = OutboxEvent::memory_created(&mem);
+    {
+        let mut guard = tracker.lock().await;
+        guard.track_memory(mem.id.as_uuid());
+        guard.track_outbox_event(created_ev.id.as_uuid());
+    }
     tx_store
         .save_manual_memory(None, &mem, &created_ev, None)
         .await
@@ -300,10 +315,9 @@ async fn create_and_index_sample_memory(
     assert!(count_after_first >= 1);
 
     // Reprocessing duplicate creation event must be idempotent (no duplicate point).
-    outbox_repo
-        .create_event(&OutboxEvent::memory_created(&mem))
-        .await
-        .unwrap();
+    let dup_ev = OutboxEvent::memory_created(&mem);
+    tracker.lock().await.track_outbox_event(dup_ev.id.as_uuid());
+    outbox_repo.create_event(&dup_ev).await.unwrap();
     let dup_report = processor.process_once().await.unwrap();
     assert!(dup_report.indexed >= 1);
     let count_after_dup = qdrant

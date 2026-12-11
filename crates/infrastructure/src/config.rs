@@ -113,6 +113,41 @@ pub struct DatabaseConfig {
     pub run_migrations_on_startup: bool,
 }
 
+/// Isolated PostgreSQL configuration strictly for live integration tests.
+///
+/// Always loaded from `PALLAVI_TEST_DATABASE_URL` and never falls back to `DATABASE_URL`.
+#[derive(Debug, Clone)]
+pub struct TestDatabaseConfig {
+    pub url: RedactedString,
+    pub database_name: String,
+    pub max_connections: u32,
+    pub min_connections: u32,
+    pub connect_timeout: Duration,
+}
+
+impl TestDatabaseConfig {
+    /// Converts this validated test database config into a `DatabaseConfig` for `connect_pool`.
+    #[must_use]
+    pub fn to_database_config(&self) -> DatabaseConfig {
+        DatabaseConfig {
+            url: self.url.clone(),
+            max_connections: self.max_connections,
+            min_connections: self.min_connections,
+            connect_timeout: self.connect_timeout,
+            run_migrations_on_startup: true,
+        }
+    }
+}
+
+/// Isolated test infrastructure bundle using `PALLAVI_TEST_DATABASE_URL` plus Qdrant & AI worker config.
+#[derive(Debug, Clone)]
+pub struct TestInfraConfig {
+    pub log_format: LogFormat,
+    pub database: TestDatabaseConfig,
+    pub qdrant: QdrantConfig,
+    pub ai_worker: AiWorkerConfig,
+}
+
 #[derive(Debug, Clone)]
 pub struct QdrantConfig {
     pub url: String,
@@ -142,6 +177,7 @@ pub struct IndexingConfig {
     pub outbox_batch_size: u32,
     pub outbox_lease_duration: Duration,
     pub rrf_k: u32,
+    pub embedding_batch_size: u32,
 }
 
 /// Validated runtime configuration loaded from `.env` and process environment variables.
@@ -161,8 +197,58 @@ pub struct AppConfig {
 impl AppConfig {
     /// Loads configuration after optionally ingesting a local `.env` file.
     pub fn from_env() -> Result<Self, ConfigError> {
-        let _ = dotenvy::dotenv();
+        load_dotenv_checked()?;
         Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    /// Loads dedicated integration-test database configuration from `.env` and process environment.
+    ///
+    /// Fails fast if `PALLAVI_TEST_DATABASE_URL` is missing, malformed, or points to a development/system database.
+    pub fn test_database_from_env() -> Result<TestDatabaseConfig, ConfigError> {
+        load_dotenv_checked()?;
+        Self::test_database_from_lookup(|key| env::var(key).ok())
+    }
+
+    /// Loads dedicated integration-test database configuration from a custom lookup closure.
+    pub fn test_database_from_lookup<F>(lookup: F) -> Result<TestDatabaseConfig, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        parse_test_database_config(&lookup)
+    }
+
+    /// Loads isolated test infrastructure (`PALLAVI_TEST_DATABASE_URL` + Qdrant + AI worker) without dev `DATABASE_URL`.
+    pub fn test_infra_from_env() -> Result<TestInfraConfig, ConfigError> {
+        load_dotenv_checked()?;
+        Self::test_infra_from_lookup(|key| env::var(key).ok())
+    }
+
+    /// Loads isolated test infrastructure from a custom lookup closure.
+    pub fn test_infra_from_lookup<F>(lookup: F) -> Result<TestInfraConfig, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let environment = match optional_with_legacy_fallback(&lookup, "PALLAVI_ENV", "SALLAVI_ENV")
+        {
+            Some(v) => Environment::parse(&v)?,
+            None => Environment::Development,
+        };
+        let log_format = match lookup("LOG_FORMAT") {
+            Some(v) if !v.trim().is_empty() => LogFormat::parse(&v)?,
+            _ => match environment {
+                Environment::Production => LogFormat::Json,
+                Environment::Development | Environment::Staging => LogFormat::Pretty,
+            },
+        };
+        let database = parse_test_database_config(&lookup)?;
+        let qdrant = parse_qdrant_config(&lookup)?;
+        let ai_worker = parse_ai_worker_config(&lookup)?;
+        Ok(TestInfraConfig {
+            log_format,
+            database,
+            qdrant,
+            ai_worker,
+        })
     }
 
     /// Loads configuration from a custom lookup closure (useful for deterministic unit tests).
@@ -381,6 +467,148 @@ where
     Ok(origins)
 }
 
+fn load_dotenv_checked() -> Result<(), ConfigError> {
+    if let Err(err) = dotenvy::dotenv()
+        && !err.not_found()
+    {
+        return Err(ConfigError::InvalidValue {
+            key: ".env",
+            reason: "invalid .env syntax (on Windows avoid unescaped backslashes '\\' by using '/' or quotes)".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Extracts the PostgreSQL database name from a `postgres://` or `postgresql://` connection string.
+fn extract_database_name_from_url(url: &str, key: &'static str) -> Result<String, ConfigError> {
+    let remainder = url
+        .strip_prefix("postgres://")
+        .or_else(|| url.strip_prefix("postgresql://"))
+        .ok_or_else(|| ConfigError::InvalidValue {
+            key,
+            reason: "must start with 'postgres://' or 'postgresql://'".to_owned(),
+        })?;
+
+    let without_query = remainder.split(['?', '#']).next().unwrap_or(remainder);
+    let (_authority, path) =
+        without_query
+            .split_once('/')
+            .ok_or_else(|| ConfigError::InvalidValue {
+                key,
+                reason: "must include '/<database_name>' path segment".to_owned(),
+            })?;
+    let db_name = path.trim_matches('/');
+    if db_name.is_empty() || db_name.contains('/') {
+        return Err(ConfigError::InvalidValue {
+            key,
+            reason: "must target a single non-empty database name".to_owned(),
+        });
+    }
+    Ok(db_name.to_owned())
+}
+
+/// Resolves the configured development database name without exposing credentials.
+pub fn configured_dev_database_name_from_env() -> Option<String> {
+    let _ = load_dotenv_checked();
+    configured_dev_database_name_from_lookup(&|key| env::var(key).ok())
+}
+
+fn configured_dev_database_name_from_lookup<F>(lookup: &F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(url) = optional_non_empty(lookup, "DATABASE_URL")
+        && let Ok(name) = extract_database_name_from_url(&url, "DATABASE_URL")
+    {
+        return Some(name);
+    }
+    optional_non_empty(lookup, "POSTGRES_DB")
+}
+
+/// Ensures an integration test connection never targets a development or system database.
+pub fn validate_test_database_identity(
+    actual_db_name: &str,
+    expected_db_name: Option<&str>,
+    dev_db_name: Option<&str>,
+) -> Result<(), ConfigError> {
+    let trimmed = actual_db_name.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_TEST_DATABASE_URL",
+            reason: "database name cannot be empty".to_owned(),
+        });
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "pallavi_memory" | "sallavi_memory" | "postgres" | "template0" | "template1"
+    ) {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_TEST_DATABASE_URL",
+            reason: format!(
+                "refusing to run integration tests against reserved/dev database '{trimmed}'"
+            ),
+        });
+    }
+    if let Some(dev_name) = dev_db_name
+        && lower == dev_name.trim().to_ascii_lowercase()
+    {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_TEST_DATABASE_URL",
+            reason: format!(
+                "refusing to run integration tests against configured dev database '{trimmed}'"
+            ),
+        });
+    }
+    if !lower.contains("test") {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_TEST_DATABASE_URL",
+            reason: format!(
+                "test database name '{trimmed}' must explicitly contain 'test' (e.g., pallavi_memory_test)"
+            ),
+        });
+    }
+    if let Some(expected) = expected_db_name
+        && lower != expected.trim().to_ascii_lowercase()
+    {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_TEST_DATABASE_URL",
+            reason: format!("connected database '{trimmed}' does not match expected '{expected}'"),
+        });
+    }
+    Ok(())
+}
+
+fn parse_test_database_config<F>(lookup: &F) -> Result<TestDatabaseConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let url = optional_non_empty(lookup, "PALLAVI_TEST_DATABASE_URL")
+        .ok_or(ConfigError::MissingEnv("PALLAVI_TEST_DATABASE_URL"))?;
+    let db_name = extract_database_name_from_url(&url, "PALLAVI_TEST_DATABASE_URL")?;
+    let dev_db = configured_dev_database_name_from_lookup(lookup);
+    validate_test_database_identity(&db_name, None, dev_db.as_deref())?;
+
+    let max_connections = parse_u32_or_default(lookup, "DATABASE_MAX_CONNECTIONS", 10)?;
+    let min_connections = parse_u32_or_default(lookup, "DATABASE_MIN_CONNECTIONS", 1)?;
+    if max_connections == 0 || min_connections > max_connections {
+        return Err(ConfigError::InvalidValue {
+            key: "DATABASE_MIN_CONNECTIONS",
+            reason: "invalid database pool connection bounds".to_owned(),
+        });
+    }
+    let connect_timeout_secs =
+        parse_positive_u64_or_default(lookup, "DATABASE_CONNECT_TIMEOUT_SECS", 5)?;
+
+    Ok(TestDatabaseConfig {
+        url: RedactedString::new(url),
+        database_name: db_name,
+        max_connections,
+        min_connections,
+        connect_timeout: Duration::from_secs(connect_timeout_secs),
+    })
+}
+
 fn parse_database_config<F>(lookup: &F) -> Result<DatabaseConfig, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
@@ -556,6 +784,13 @@ where
             reason: "must be greater than 0".to_owned(),
         });
     }
+    let embedding_batch_size = parse_u32_or_default(lookup, "PALLAVI_EMBEDDING_BATCH_SIZE", 32)?;
+    if embedding_batch_size == 0 || embedding_batch_size > 256 {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_EMBEDDING_BATCH_SIZE",
+            reason: "must be between 1 and 256".to_owned(),
+        });
+    }
 
     Ok(IndexingConfig {
         outbox_worker_enabled,
@@ -563,6 +798,7 @@ where
         outbox_batch_size: batch_size,
         outbox_lease_duration: Duration::from_secs(lease_secs),
         rrf_k,
+        embedding_batch_size,
     })
 }
 
@@ -662,5 +898,58 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(precedence.environment, Environment::Development);
+    }
+
+    #[test]
+    fn test_database_requires_explicit_env_without_dev_fallback() {
+        let err = AppConfig::test_database_from_lookup(map_lookup(&[
+            (
+                "DATABASE_URL",
+                "postgres://pallavi:secret@127.0.0.1:5432/pallavi_memory",
+            ),
+            ("POSTGRES_DB", "pallavi_memory"),
+        ]))
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::MissingEnv("PALLAVI_TEST_DATABASE_URL")
+        ));
+    }
+
+    #[test]
+    fn test_database_rejects_dev_and_system_databases_and_redacts_secret() {
+        for forbidden in [
+            "postgres://pallavi:secret@127.0.0.1:5432/pallavi_memory",
+            "postgres://sallavi:secret@127.0.0.1:5432/sallavi_memory",
+            "postgres://pallavi:secret@127.0.0.1:5432/postgres",
+            "postgres://pallavi:secret@127.0.0.1:5432/custom_dev",
+            "postgres://pallavi:secret@127.0.0.1:5432/staging_db",
+        ] {
+            let err = AppConfig::test_database_from_lookup(map_lookup(&[
+                ("POSTGRES_DB", "custom_dev"),
+                ("PALLAVI_TEST_DATABASE_URL", forbidden),
+            ]))
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                ConfigError::InvalidValue {
+                    key: "PALLAVI_TEST_DATABASE_URL",
+                    ..
+                }
+            ));
+        }
+
+        let valid = AppConfig::test_database_from_lookup(map_lookup(&[
+            ("POSTGRES_DB", "sallavi_memory"),
+            (
+                "PALLAVI_TEST_DATABASE_URL",
+                "postgres://sallavi:super_secret_pw@127.0.0.1:5432/pallavi_memory_test?sslmode=disable",
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(valid.database_name, "pallavi_memory_test");
+        let debug_repr = format!("{valid:?}");
+        assert!(!debug_repr.contains("super_secret_pw"));
+        assert!(debug_repr.contains("[REDACTED]"));
     }
 }

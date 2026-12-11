@@ -301,17 +301,32 @@ cargo test --workspace
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-Run live PostgreSQL and Qdrant integration tests (requires running Docker Compose PostgreSQL/Qdrant and `.env`):
+Run isolated live PostgreSQL and Qdrant integration tests (requires running Docker Compose PostgreSQL/Qdrant and `PALLAVI_TEST_DATABASE_URL` in `.env`; **never** falls back to the development database):
 
 ```powershell
-# PostgreSQL ingestion, outbox leases & crash recovery tests
+# 1. One-time creation of isolated test DB (pallavi_memory_test) and PALLAVI_TEST_DATABASE_URL in .env
+.\scripts\setup-test-db.ps1
+
+# 2. PostgreSQL ingestion, outbox leases & crash recovery tests (on PALLAVI_TEST_DATABASE_URL)
 cargo test -p pallavi-infrastructure --test postgres_ingestion -- --ignored
 
-# Live PostgreSQL + Qdrant hybrid indexing, RRF search, reindex & deletion test (uses deterministic 1024-dim vectors)
+# 3. Live PostgreSQL + Qdrant hybrid indexing, RRF search, reindex & deletion test (isolated DB + ephemeral pallavi_it_* Qdrant collection)
 cargo test -p pallavi-infrastructure --test qdrant_semantic -- --ignored
 
-# Real BAAI/bge-m3 semantic test (ONLY after installing .[embeddings] & downloading BAAI/bge-m3 weights + running AI worker)
+# 4. Real BAAI/bge-m3 semantic test (isolated DB + ephemeral pallavi_real_bge_* collection; requires .[embeddings], local weights & running AI worker)
 cargo test -p pallavi-infrastructure --test real_bge_m3 -- --ignored
+```
+
+To run all unit + isolated integration checks together:
+
+```powershell
+.\scripts\verify-all.ps1 -IncludeIntegrationTests
+```
+
+If an older dev DB contains historical integration-test fixtures from before M03.1 isolation, inspect them safely in read-only dry-run mode (never deletes automatically or uses content heuristics alone):
+
+```powershell
+.\scripts\cleanup-dev-fixtures.ps1
 ```
 
 ---

@@ -278,6 +278,7 @@ pub struct ReindexMemoriesUseCase {
     vector_store: Arc<dyn VectorStore>,
     collection_spec: VectorCollectionSpec,
     batch_size: u32,
+    embedding_batch_size: u32,
 }
 
 impl ReindexMemoriesUseCase {
@@ -289,14 +290,23 @@ impl ReindexMemoriesUseCase {
         collection_spec: VectorCollectionSpec,
         batch_size: u32,
     ) -> Self {
+        let clamped = batch_size.clamp(1, 100);
         Self {
             memory_repo,
             outbox_repo,
             embeddings,
             vector_store,
             collection_spec,
-            batch_size: batch_size.clamp(1, 100),
+            batch_size: clamped,
+            embedding_batch_size: clamped,
         }
+    }
+
+    /// Overrides the maximum batch size sent per AI-worker `/api/v1/embeddings` call.
+    #[must_use]
+    pub fn with_embedding_batch_size(mut self, embedding_batch_size: u32) -> Self {
+        self.embedding_batch_size = embedding_batch_size.clamp(1, 256);
+        self
     }
 
     pub async fn execute(
@@ -362,38 +372,43 @@ impl ReindexMemoriesUseCase {
             report.missing_found += targets.len();
 
             if !targets.is_empty() {
-                let inputs: Vec<EmbeddingInput> = targets
-                    .iter()
-                    .map(|m| EmbeddingInput {
-                        id: m.id.as_uuid().to_string(),
-                        text: m.content.as_str().to_owned(),
-                    })
-                    .collect();
+                let chunk_limit = usize::try_from(self.embedding_batch_size)
+                    .unwrap_or(1)
+                    .max(1);
+                for chunk in targets.chunks(chunk_limit) {
+                    let inputs: Vec<EmbeddingInput> = chunk
+                        .iter()
+                        .map(|m| EmbeddingInput {
+                            id: m.id.as_uuid().to_string(),
+                            text: m.content.as_str().to_owned(),
+                        })
+                        .collect();
 
-                match self.embeddings.embed_batch(inputs).await {
-                    Ok(batch) if batch.embeddings.len() == targets.len() => {
-                        let mut points = Vec::with_capacity(targets.len());
-                        for (mem, emb) in targets.iter().zip(batch.embeddings) {
-                            validate_query_embedding(
-                                &emb.dense,
-                                emb.sparse.as_ref(),
-                                expected_dim,
-                            )?;
-                            points.push(build_memory_vector_point(mem, emb.dense, emb.sparse));
+                    match self.embeddings.embed_batch(inputs).await {
+                        Ok(batch) if batch.embeddings.len() == chunk.len() => {
+                            let mut points = Vec::with_capacity(chunk.len());
+                            for (mem, emb) in chunk.iter().zip(batch.embeddings) {
+                                validate_query_embedding(
+                                    &emb.dense,
+                                    emb.sparse.as_ref(),
+                                    expected_dim,
+                                )?;
+                                points.push(build_memory_vector_point(mem, emb.dense, emb.sparse));
+                            }
+                            self.vector_store
+                                .upsert_points(&self.collection_spec.collection_name, points)
+                                .await?;
+                            report.indexed += chunk.len();
                         }
-                        self.vector_store
-                            .upsert_points(&self.collection_spec.collection_name, points)
-                            .await?;
-                        report.indexed += targets.len();
-                    }
-                    Ok(_) => {
-                        return Err(ApplicationError::ExternalService(
-                            "embedding batch length mismatch during reindex".to_owned(),
-                        ));
-                    }
-                    Err(err) => {
-                        report.failed += targets.len();
-                        return Err(err);
+                        Ok(_) => {
+                            return Err(ApplicationError::ExternalService(
+                                "embedding batch length mismatch during reindex".to_owned(),
+                            ));
+                        }
+                        Err(err) => {
+                            report.failed += chunk.len();
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -507,6 +522,7 @@ mod tests {
         events: Mutex<Vec<OutboxEvent>>,
         qdrant_points: Mutex<HashMap<MemoryId, VectorUpsertPoint>>,
         fail_embed: Mutex<bool>,
+        embed_batch_sizes: Mutex<Vec<usize>>,
     }
 
     #[async_trait]
@@ -631,6 +647,7 @@ mod tests {
             &self,
             inputs: Vec<EmbeddingInput>,
         ) -> Result<EmbeddingBatchResult, ApplicationError> {
+            self.embed_batch_sizes.lock().unwrap().push(inputs.len());
             if *self.fail_embed.lock().unwrap() {
                 return Err(ApplicationError::ExternalService(
                     "embedding unavailable".to_owned(),
@@ -805,5 +822,50 @@ mod tests {
             infra.events.lock().unwrap().last().unwrap().status,
             OutboxStatus::Failed
         );
+    }
+
+    #[tokio::test]
+    async fn reindex_chunks_embedding_calls_by_configured_embedding_batch_size() {
+        let infra = Arc::new(MockIndexingInfra::default());
+        for idx in 0..3 {
+            let mem = MemoryRecord::new(NewMemoryRecord {
+                memory_type: MemoryType::Fact,
+                content: format!("Reindex chunking memory #{idx}"),
+                source: "manual".to_owned(),
+                source_id: None,
+                importance: 0.8,
+                confidence: 1.0,
+                metadata: json!({}),
+            })
+            .unwrap();
+            infra.insert(&mem).await.unwrap();
+        }
+
+        let reindex = ReindexMemoriesUseCase::new(
+            infra.clone(),
+            infra.clone(),
+            infra.clone(),
+            infra.clone(),
+            VectorCollectionSpec {
+                collection_name: "pallavi_memories".to_owned(),
+                dense_vector_name: "dense".to_owned(),
+                dense_dimension: 4,
+                distance: VectorDistanceMetric::Cosine,
+                sparse_vector_name: "sparse".to_owned(),
+                on_disk_payload: true,
+                sparse_use_idf: false,
+            },
+            10,
+        )
+        .with_embedding_batch_size(1);
+
+        let report = reindex
+            .execute(ReindexMode::MissingOnly, false)
+            .await
+            .unwrap();
+        assert_eq!(report.scanned_memories, 3);
+        assert_eq!(report.missing_found, 3);
+        assert_eq!(report.indexed, 3);
+        assert_eq!(*infra.embed_batch_sizes.lock().unwrap(), vec![1, 1, 1]);
     }
 }

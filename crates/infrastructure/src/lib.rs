@@ -13,6 +13,8 @@ pub use ai_worker::HttpAiWorkerClient;
 pub use config::{
     AiWorkerConfig, AppConfig, ConfigError, CorsConfig, DatabaseConfig, Environment,
     IndexingConfig, IngestionConfig, LogFormat, QdrantConfig, RedactedString, ServerConfig,
+    TestDatabaseConfig, TestInfraConfig, configured_dev_database_name_from_env,
+    validate_test_database_identity,
 };
 pub use postgres::{
     PgHealthProbe, PgIdempotencyStore, PgMemoryRepository, PgMemorySourceRepository,

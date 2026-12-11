@@ -157,14 +157,17 @@ fn build_app_state(
             config.qdrant.collection_spec.clone(),
             config.indexing.rrf_k,
         )),
-        reindex: Arc::new(ReindexMemoriesUseCase::new(
-            memory_repo,
-            outbox_repo.clone(),
-            ai_worker.clone(),
-            qdrant_store.clone(),
-            config.qdrant.collection_spec.clone(),
-            config.indexing.outbox_batch_size,
-        )),
+        reindex: Arc::new(
+            ReindexMemoriesUseCase::new(
+                memory_repo,
+                outbox_repo.clone(),
+                ai_worker.clone(),
+                qdrant_store.clone(),
+                config.qdrant.collection_spec.clone(),
+                config.indexing.outbox_batch_size,
+            )
+            .with_embedding_batch_size(config.indexing.embedding_batch_size),
+        ),
         indexing_health: Arc::new(GetIndexingHealthUseCase::new(
             ai_worker,
             qdrant_store.clone(),

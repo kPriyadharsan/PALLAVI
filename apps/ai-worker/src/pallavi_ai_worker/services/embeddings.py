@@ -215,7 +215,7 @@ class FlagEmbeddingBgeM3Backend(EmbeddingBackend):
             self._model = BGEM3FlagModel(
                 model_source,
                 use_fp16=use_fp16,
-                device=resolved_device,
+                devices=resolved_device,
             )
             self._resolved_device = resolved_device
         except Exception as exc:
@@ -419,21 +419,21 @@ class BgeM3EmbeddingService(LazyModelService):
             if self._backend is None or not self._backend.is_loaded():
                 await asyncio.to_thread(self.load)
 
-        assert self._backend is not None
-        texts = [item.text for item in request.inputs]
+            assert self._backend is not None
+            texts = [item.text for item in request.inputs]
 
-        try:
-            dense_rows, sparse_rows = await asyncio.to_thread(
-                self._backend.encode_sync,
-                texts,
-                return_dense=request.return_dense,
-                return_sparse=request.return_sparse,
-            )
-        except EmbeddingModelUnavailableError:
-            raise
-        except Exception as exc:
-            logger.exception("BGE-M3 inference failed: %s", type(exc).__name__)
-            raise EmbeddingInferenceError(f"embedding inference failed: {exc}") from exc
+            try:
+                dense_rows, sparse_rows = await asyncio.to_thread(
+                    self._backend.encode_sync,
+                    texts,
+                    return_dense=request.return_dense,
+                    return_sparse=request.return_sparse,
+                )
+            except EmbeddingModelUnavailableError:
+                raise
+            except Exception as exc:
+                logger.exception("BGE-M3 inference failed: %s", type(exc).__name__)
+                raise EmbeddingInferenceError(f"embedding inference failed: {exc}") from exc
 
         results: list[DenseSparseEmbeddingItem] = []
         for idx, item in enumerate(request.inputs):
