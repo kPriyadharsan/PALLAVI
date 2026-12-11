@@ -35,6 +35,12 @@ def test_env_example_contains_essential_configuration() -> None:
         "QDRANT_DENSE_VECTOR_SIZE=1024",
         "AI_WORKER_HOST=",
         "AI_WORKER_PORT=",
+        "SALLAVI_EXTRACTION_PROVIDER=",
+        "SALLAVI_EXTRACTION_BASE_URL=",
+        "SALLAVI_EXTRACTION_API_KEY=",
+        "SALLAVI_EXTRACTION_MODEL=",
+        "SALLAVI_EXTRACTION_TIMEOUT_SECS=",
+        "INGESTION_MAX_DOCUMENT_BYTES=",
         "AI_EMBEDDING_MODEL=BAAI/bge-m3",
     ]
     for key in required_keys:

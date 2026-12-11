@@ -3,7 +3,7 @@
 **SALLAVI** is a modular, local-first Personal AI Agent infrastructure engineered with a **Rust (Edition 2024)** core, a **Python 3.12+ FastAPI** AI/ML inference worker, **PostgreSQL** as the authoritative structured memory store, and **Qdrant** as the vector search index.
 
 > **Repository:** <https://github.com/kPriyadharsan/SALLAVI>  
-> **Current Phase:** Milestone 01 — Foundation & System Architecture  
+> **Current Phase:** Milestone 02 — Intelligent Memory Ingestion Engine  
 > **Architecture Reference:** [docs/architecture.md](docs/architecture.md)
 
 ---
@@ -12,12 +12,12 @@
 
 | Layer / Service | Location | Responsibility |
 | --- | --- | --- |
-| **Domain** | [`crates/domain`](crates/domain) | Pure entities (`MemoryRecord`, `MemorySource`), value objects, validation rules, and `DomainError`. Zero DB or HTTP dependencies. |
-| **Application** | [`crates/application`](crates/application) | Repository traits, vector store ports, embedding/reranking contracts, readiness probes, and use cases. |
-| **Infrastructure** | [`crates/infrastructure`](crates/infrastructure) | Env config (with secret redaction), structured tracing, SQLx PostgreSQL pool/migrations, Qdrant gRPC adapter (`1024`-dim dense + sparse), and AI worker HTTP client. |
-| **Rust API** | [`apps/api`](apps/api) | Axum HTTP server, `/api/v1/health/live`, `/api/v1/health/ready`, Tower middleware (request IDs, tracing, timeouts, restrictive CORS), and Utoipa OpenAPI/Swagger UI. |
-| **Python AI Worker** | [`apps/ai-worker`](apps/ai-worker) | Independent FastAPI service with Pydantic contracts and lazy-initialized module stubs for `BAAI/bge-m3` embeddings, `BAAI/bge-reranker-v2-m3`, and extraction. |
-| **Migrations** | [`infrastructure/postgres/migrations`](infrastructure/postgres/migrations) | Authoritative SQLx schema (`memory_sources`, `memories`, indexes, check constraints, `updated_at` triggers). |
+| **Domain** | [`crates/domain`](crates/domain) | Pure entities (`MemoryRecord`, `MemorySource`, `MemoryCandidate`, `OutboxEvent`, `ValidatedDocument`), validation rules, deduplication, and `DomainError`. Zero DB or HTTP dependencies. |
+| **Application** | [`crates/application`](crates/application) | Repository ports, `OutboxRepository`, `TransactionalMemoryStore`, `ExtractionProvider`, `VectorStore`, and ingestion/CRUD use cases. |
+| **Infrastructure** | [`crates/infrastructure`](crates/infrastructure) | Env config (with secret redaction), structured tracing, SQLx PostgreSQL stores & migrations, Qdrant gRPC adapter, and AI worker HTTP client. |
+| **Rust API** | [`apps/api`](apps/api) | Axum HTTP server (`/api/v1/health/*`, `/api/v1/memories*`, `/api/v1/ingestion/health`), Tower middleware, centralized error handling, and Utoipa OpenAPI/Swagger UI. |
+| **Python AI Worker** | [`apps/ai-worker`](apps/ai-worker) | Independent FastAPI service with versioned extraction prompts (`llm/prompts/`), OpenAI-compatible structured JSON extraction, and safe document text extraction (`txt`, `md`, text `pdf`). |
+| **Migrations** | [`infrastructure/postgres/migrations`](infrastructure/postgres/migrations) | Authoritative SQLx migrations (`memory_sources`, `memories`, `outbox_events`, indexes, constraints, and triggers). |
 
 ---
 
@@ -26,11 +26,12 @@
 - **Rust** stable toolchain (1.88+ / Edition 2024; pinned via [`rust-toolchain.toml`](rust-toolchain.toml))
 - **Visual Studio 2022 Build Tools** (MSVC linker for `x86_64-pc-windows-msvc`)
 - **Python 3.12+**
-- **Docker Desktop** *(optional for standalone API smoke testing, required for local PostgreSQL + Qdrant containers)*
+- **Docker Desktop** *(required to run local PostgreSQL and Qdrant containers)*
+- **Optional OpenAI-Compatible LLM Endpoint** *(required only for `POST /api/v1/memories/ingest`; manual `POST /api/v1/memories` works without any AI provider)*
 
 ---
 
-## How to Start SALLAVI (For Now — Milestone 01)
+## Quick Start (Windows PowerShell)
 
 ### 1. Clone & Configure Environment
 
@@ -40,7 +41,14 @@ cd SALLAVI
 Copy-Item .env.example .env
 ```
 
-Open `.env` and replace `POSTGRES_PASSWORD` (and the matching password inside `DATABASE_URL`) with a local password.
+Edit `.env`:
+- Replace `POSTGRES_PASSWORD` (and the matching password inside `DATABASE_URL`).
+- To enable AI extraction (`POST /api/v1/memories/ingest`), configure:
+  - `SALLAVI_EXTRACTION_PROVIDER=openai_compatible`
+  - `SALLAVI_EXTRACTION_BASE_URL` (e.g., `http://127.0.0.1:11434/v1` for local Ollama or `https://api.openai.com/v1`)
+  - `SALLAVI_EXTRACTION_API_KEY` (leave blank for local unauthenticated servers)
+  - `SALLAVI_EXTRACTION_MODEL` (e.g., `qwen2.5:14b` or `gpt-4o-mini`)
+  - `SALLAVI_EXTRACTION_TIMEOUT_SECS=30`
 
 ### 2. Set Up Python Virtual Environment
 
@@ -50,19 +58,19 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".\apps\ai-worker[dev]"
 ```
 
-### 3. Option A — Full Local Stack (With Docker Desktop)
-
-Start PostgreSQL and Qdrant:
+### 3. Start PostgreSQL and Qdrant (Docker Compose)
 
 ```powershell
 docker compose up -d
 docker compose ps
 ```
 
-Then start both services in separate PowerShell terminals:
+### 4. Start the Rust Core API & Python AI Worker
+
+Open two PowerShell terminals at the repository root:
 
 ```powershell
-# Terminal 1 — Rust Core API (runs SQLx migrations automatically on startup)
+# Terminal 1 — Rust Core API (applies SQLx migrations on startup)
 cargo run -p sallavi-api
 ```
 
@@ -71,50 +79,99 @@ cargo run -p sallavi-api
 .\.venv\Scripts\python.exe -m uvicorn sallavi_ai_worker.main:app --app-dir apps/ai-worker/src --host 127.0.0.1 --port 8090
 ```
 
-### 3. Option B — Standalone Without Docker (Quick API & Worker Check)
-
-If Docker Desktop is not installed yet, you can still start both HTTP servers to inspect liveness, OpenAPI/Swagger UI, and readiness behavior:
-
-```powershell
-# Terminal 1 — Rust Core API without startup DB migrations
-$env:RUN_MIGRATIONS_ON_STARTUP = "false"
-cargo run -p sallavi-api
-```
-
-```powershell
-# Terminal 2 — Python AI Worker
-.\.venv\Scripts\python.exe -m uvicorn sallavi_ai_worker.main:app --app-dir apps/ai-worker/src --host 127.0.0.1 --port 8090
-```
-
-*(Note: `GET /api/v1/health/ready` on the Rust API will return HTTP `503` until PostgreSQL and Qdrant are running.)*
+*(If running standalone API smoke checks without Docker, set `$env:RUN_MIGRATIONS_ON_STARTUP = "false"` before `cargo run -p sallavi-api`.)*
 
 ---
 
-## Endpoints
+## API Endpoints & PowerShell Examples
 
-| Service | Endpoint | Purpose |
-| --- | --- | --- |
-| Rust API | `http://127.0.0.1:8080/api/v1/health/live` | Liveness check (`200 OK`) |
-| Rust API | `http://127.0.0.1:8080/api/v1/health/ready` | PostgreSQL + Qdrant readiness (`200` / `503`) |
-| Rust API | `http://127.0.0.1:8080/swagger-ui/` | Interactive Swagger UI |
-| Rust API | `http://127.0.0.1:8080/api/v1/openapi.json` | OpenAPI 3.1 JSON specification |
-| AI Worker | `http://127.0.0.1:8090/api/v1/health/live` | Worker liveness check (`200 OK`) |
-| AI Worker | `http://127.0.0.1:8090/api/v1/health/ready` | Lazy model lifecycle status (`200 OK`) |
-| AI Worker | `http://127.0.0.1:8090/docs` | FastAPI OpenAPI docs |
+### Health & OpenAPI Docs
 
-Quick PowerShell check:
+- Rust Liveness: `GET http://127.0.0.1:8080/api/v1/health/live`
+- Rust Readiness: `GET http://127.0.0.1:8080/api/v1/health/ready`
+- Ingestion Health: `GET http://127.0.0.1:8080/api/v1/ingestion/health`
+- Swagger UI: `http://127.0.0.1:8080/swagger-ui/`
+- OpenAPI JSON: `http://127.0.0.1:8080/api/v1/openapi.json`
+- Python AI Worker Docs: `http://127.0.0.1:8090/docs`
+
+### Manual Memory Creation (Works Without AI Provider)
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:8080/api/v1/health/live
-Invoke-RestMethod http://127.0.0.1:8090/api/v1/health/live
-Invoke-RestMethod http://127.0.0.1:8090/api/v1/health/ready
+$manualBody = @{
+    memory_type  = "preference"
+    content      = "User prefers Rust Edition 2024 for SALLAVI core services."
+    source_type  = "manual"
+    source_title = "Architecture preferences"
+    importance   = 0.9
+    confidence   = 1.0
+    metadata     = @{ tags = @("rust", "architecture") }
+} | ConvertTo-Json
+
+$created = Invoke-RestMethod `
+    -Method Post `
+    -Uri "http://127.0.0.1:8080/api/v1/memories" `
+    -ContentType "application/json" `
+    -Body $manualBody
+
+$created | ConvertTo-Json -Depth 5
+```
+
+### Intelligent Memory Ingestion (AI Extraction + Atomic Outbox)
+
+```powershell
+$ingestBody = @{
+    content      = "I am learning Rust and want to use it as a major technology in SALLAVI."
+    source_type  = "manual"
+    source_title = "Rust learning goals"
+} | ConvertTo-Json
+
+$ingested = Invoke-RestMethod `
+    -Method Post `
+    -Uri "http://127.0.0.1:8080/api/v1/memories/ingest" `
+    -ContentType "application/json" `
+    -Body $ingestBody
+
+$ingested | ConvertTo-Json -Depth 5
+```
+
+### Document Ingestion (Plain Text / Markdown / Text PDF)
+
+```powershell
+$docBody = @{
+    source_type  = "document"
+    source_title = "Project Notes"
+    document     = @{
+        filename     = "notes.md"
+        content_type = "text/markdown"
+        content_text = "# SALLAVI Notes`nPostgreSQL is the authoritative memory store."
+    }
+} | ConvertTo-Json -Depth 4
+
+Invoke-RestMethod `
+    -Method Post `
+    -Uri "http://127.0.0.1:8080/api/v1/memories/ingest" `
+    -ContentType "application/json" `
+    -Body $docBody
+```
+
+### Retrieve, List, and Delete Memories
+
+```powershell
+# List newest-first with optional memory_type filter
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/memories?memory_type=preference&limit=20&offset=0"
+
+# Retrieve single memory by UUID
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/memories/$($created.memory.id)"
+
+# Delete memory atomically (creates memory.deleted outbox event)
+Invoke-RestMethod -Method Delete "http://127.0.0.1:8080/api/v1/memories/$($created.memory.id)"
 ```
 
 ---
 
 ## Verification & Tests
 
-Run all formatting, Clippy, Rust tests, and Python tests at once:
+Run all formatting, Clippy, Rust unit/API tests, and Python tests:
 
 ```powershell
 .\scripts\verify-all.ps1
@@ -126,7 +183,14 @@ Or run individually:
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m ruff check apps/ai-worker tests
+.\.venv\Scripts\python.exe -m pytest -v
+```
+
+Run live PostgreSQL integration tests (requires running Docker Compose PostgreSQL and `.env`):
+
+```powershell
+cargo test -p sallavi-infrastructure --test postgres_ingestion -- --ignored
 ```
 
 ---

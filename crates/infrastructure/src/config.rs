@@ -124,7 +124,13 @@ pub struct QdrantConfig {
 pub struct AiWorkerConfig {
     pub url: String,
     pub timeout: Duration,
+    pub extraction_timeout: Duration,
     pub internal_token: Option<RedactedString>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IngestionConfig {
+    pub max_document_bytes: usize,
 }
 
 /// Validated runtime configuration loaded from `.env` and process environment variables.
@@ -137,6 +143,7 @@ pub struct AppConfig {
     pub database: DatabaseConfig,
     pub qdrant: QdrantConfig,
     pub ai_worker: AiWorkerConfig,
+    pub ingestion: IngestionConfig,
 }
 
 impl AppConfig {
@@ -183,6 +190,7 @@ impl AppConfig {
         let database = parse_database_config(&lookup)?;
         let qdrant = parse_qdrant_config(&lookup)?;
         let ai_worker = parse_ai_worker_config(&lookup)?;
+        let ingestion = parse_ingestion_config(&lookup)?;
 
         Ok(Self {
             environment,
@@ -192,6 +200,7 @@ impl AppConfig {
             database,
             qdrant,
             ai_worker,
+            ingestion,
         })
     }
 }
@@ -445,14 +454,31 @@ where
     }
 
     let timeout_secs = parse_positive_u64_or_default(lookup, "AI_WORKER_TIMEOUT_SECS", 15)?;
+    let extraction_timeout_secs =
+        parse_positive_u64_or_default(lookup, "SALLAVI_EXTRACTION_TIMEOUT_SECS", 35)?;
     let internal_token =
         optional_non_empty(lookup, "AI_WORKER_INTERNAL_TOKEN").map(RedactedString::new);
 
     Ok(AiWorkerConfig {
         url,
         timeout: Duration::from_secs(timeout_secs),
+        extraction_timeout: Duration::from_secs(extraction_timeout_secs.max(timeout_secs)),
         internal_token,
     })
+}
+
+fn parse_ingestion_config<F>(lookup: &F) -> Result<IngestionConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw_bytes =
+        parse_positive_u64_or_default(lookup, "INGESTION_MAX_DOCUMENT_BYTES", 2 * 1024 * 1024)?;
+    let max_document_bytes = usize::try_from(raw_bytes).map_err(|_| ConfigError::InvalidValue {
+        key: "INGESTION_MAX_DOCUMENT_BYTES",
+        reason: "exceeds platform usize limit".to_owned(),
+    })?;
+
+    Ok(IngestionConfig { max_document_bytes })
 }
 
 #[cfg(test)]

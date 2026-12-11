@@ -16,6 +16,18 @@ pub enum ApplicationError {
     #[error("external AI service failure: {0}")]
     ExternalService(String),
 
+    #[error("extraction service is not configured: {0}")]
+    ExtractionNotConfigured(String),
+
+    #[error("extraction request timed out: {0}")]
+    ExtractionTimeout(String),
+
+    #[error("invalid response from extraction provider: {0}")]
+    InvalidExtractionResponse(String),
+
+    #[error("unsupported media type: {0}")]
+    UnsupportedMediaType(String),
+
     #[error("configuration error: {0}")]
     Configuration(String),
 }

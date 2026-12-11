@@ -17,6 +17,8 @@ from sallavi_ai_worker.schemas.embeddings import (
 )
 from sallavi_ai_worker.schemas.extraction import (
     ExtractedMemoryCandidate,
+    ExtractionDocumentPayload,
+    ExtractionHealthResponse,
     ExtractionSourceKind,
     ExtractMemoriesRequest,
     ExtractMemoriesResponse,
@@ -39,6 +41,8 @@ __all__ = [
     "ExtractMemoriesRequest",
     "ExtractMemoriesResponse",
     "ExtractedMemoryCandidate",
+    "ExtractionDocumentPayload",
+    "ExtractionHealthResponse",
     "ExtractionSourceKind",
     "LivenessResponse",
     "MemoryCandidateType",

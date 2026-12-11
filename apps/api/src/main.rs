@@ -1,15 +1,20 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use sallavi_application::{CheckReadinessUseCase, DependencyProbe, EnsureVectorCollectionUseCase};
+use sallavi_application::{
+    CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase, DependencyProbe,
+    EnsureVectorCollectionUseCase, GetIngestionHealthUseCase, GetMemoryUseCase,
+    IngestMemoryUseCase, ListMemoriesUseCase,
+};
 use sallavi_infrastructure::{
-    AppConfig, PgHealthProbe, QdrantHealthProbe, QdrantVectorStore, connect_pool,
-    connect_pool_lazy, init_tracing, run_migrations,
+    AppConfig, HttpAiWorkerClient, PgHealthProbe, PgMemoryRepository, PgTransactionalMemoryStore,
+    QdrantHealthProbe, QdrantVectorStore, connect_pool, connect_pool_lazy, init_tracing,
+    run_migrations,
 };
 use tokio::net::TcpListener;
 
 use sallavi_api::build_router;
-use sallavi_api::state::AppState;
+use sallavi_api::state::{AppState, MemoryServices};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -54,12 +59,32 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    let ai_worker = Arc::new(
+        HttpAiWorkerClient::from_config(&config.ai_worker)
+            .context("failed initializing AI worker HTTP client")?,
+    );
+    let memory_repo = Arc::new(PgMemoryRepository::new(pg_pool.clone()));
+    let transactional_store = Arc::new(PgTransactionalMemoryStore::new(pg_pool.clone()));
+
+    let memory_services = MemoryServices {
+        create_manual: Arc::new(CreateManualMemoryUseCase::new(transactional_store.clone())),
+        ingest: Arc::new(IngestMemoryUseCase::new(
+            ai_worker.clone(),
+            transactional_store.clone(),
+            config.ingestion.max_document_bytes,
+        )),
+        get: Arc::new(GetMemoryUseCase::new(memory_repo.clone())),
+        list: Arc::new(ListMemoriesUseCase::new(memory_repo.clone())),
+        delete: Arc::new(DeleteMemoryUseCase::new(memory_repo, transactional_store)),
+        ingestion_health: Arc::new(GetIngestionHealthUseCase::new(ai_worker)),
+    };
+
     let probes: Vec<Arc<dyn DependencyProbe>> = vec![
         Arc::new(PgHealthProbe::new(pg_pool, config.database.connect_timeout)),
         Arc::new(QdrantHealthProbe::new((*qdrant_store).clone())),
     ];
     let readiness_use_case = Arc::new(CheckReadinessUseCase::new(probes));
-    let app_state = AppState::new(readiness_use_case);
+    let app_state = AppState::with_memory_services(readiness_use_case, memory_services);
 
     let router = build_router(app_state, &config.cors, config.server.request_timeout)
         .context("failed building Axum HTTP router")?;

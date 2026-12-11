@@ -1,6 +1,20 @@
 use std::sync::Arc;
 
-use sallavi_application::CheckReadinessUseCase;
+use sallavi_application::{
+    CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase,
+    GetIngestionHealthUseCase, GetMemoryUseCase, IngestMemoryUseCase, ListMemoriesUseCase,
+};
+
+/// Container for memory and ingestion use cases injected into HTTP handlers.
+#[derive(Clone)]
+pub struct MemoryServices {
+    pub create_manual: Arc<CreateManualMemoryUseCase>,
+    pub ingest: Arc<IngestMemoryUseCase>,
+    pub get: Arc<GetMemoryUseCase>,
+    pub list: Arc<ListMemoriesUseCase>,
+    pub delete: Arc<DeleteMemoryUseCase>,
+    pub ingestion_health: Arc<GetIngestionHealthUseCase>,
+}
 
 /// Shared immutable application state injected into Axum route handlers.
 #[derive(Clone)]
@@ -8,14 +22,30 @@ pub struct AppState {
     pub service_name: &'static str,
     pub service_version: &'static str,
     pub readiness_use_case: Arc<CheckReadinessUseCase>,
+    pub memory_services: Option<MemoryServices>,
 }
 
 impl AppState {
+    /// Creates an application state containing readiness probes (useful for health-only tests).
     pub fn new(readiness_use_case: Arc<CheckReadinessUseCase>) -> Self {
         Self {
             service_name: "sallavi-api",
             service_version: env!("CARGO_PKG_VERSION"),
             readiness_use_case,
+            memory_services: None,
+        }
+    }
+
+    /// Creates a full application state with readiness and Milestone 02 memory/ingestion use cases.
+    pub fn with_memory_services(
+        readiness_use_case: Arc<CheckReadinessUseCase>,
+        memory_services: MemoryServices,
+    ) -> Self {
+        Self {
+            service_name: "sallavi-api",
+            service_version: env!("CARGO_PKG_VERSION"),
+            readiness_use_case,
+            memory_services: Some(memory_services),
         }
     }
 }

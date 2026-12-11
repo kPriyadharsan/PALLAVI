@@ -1,9 +1,17 @@
 """Environment-based configuration for the SALLAVI Python AI worker."""
 
 from functools import lru_cache
+from pathlib import Path
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_prompts_dir() -> str:
+    """Resolves the repository `llm/prompts` directory relative to this module."""
+    # .../apps/ai-worker/src/sallavi_ai_worker/config.py -> repo root is 5 parents up
+    candidate = Path(__file__).resolve().parents[4] / "llm" / "prompts"
+    return str(candidate)
 
 
 class WorkerSettings(BaseSettings):
@@ -28,9 +36,29 @@ class WorkerSettings(BaseSettings):
 
     embedding_model: str = Field(default="BAAI/bge-m3", alias="AI_EMBEDDING_MODEL")
     reranker_model: str = Field(default="BAAI/bge-reranker-v2-m3", alias="AI_RERANKER_MODEL")
-    extraction_model: str = Field(default="unconfigured", alias="AI_EXTRACTION_MODEL")
     lazy_load_models: bool = Field(default=True, alias="AI_LAZY_LOAD_MODELS")
     dense_embedding_dimension: int = Field(default=1024, ge=1, alias="QDRANT_DENSE_VECTOR_SIZE")
+
+    # Milestone 02 Extraction Engine Configuration
+    extraction_provider: str | None = Field(default=None, alias="SALLAVI_EXTRACTION_PROVIDER")
+    extraction_base_url: str | None = Field(default=None, alias="SALLAVI_EXTRACTION_BASE_URL")
+    extraction_api_key: SecretStr | None = Field(
+        default=None, alias="SALLAVI_EXTRACTION_API_KEY"
+    )
+    extraction_model: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("SALLAVI_EXTRACTION_MODEL", "AI_EXTRACTION_MODEL"),
+    )
+    extraction_timeout_secs: float = Field(
+        default=30.0, gt=0.0, le=300.0, alias="SALLAVI_EXTRACTION_TIMEOUT_SECS"
+    )
+    extraction_prompt_version: str = Field(
+        default="v1", alias="SALLAVI_EXTRACTION_PROMPT_VERSION"
+    )
+    prompts_dir: str = Field(default_factory=_default_prompts_dir, alias="SALLAVI_PROMPTS_DIR")
+    max_document_bytes: int = Field(
+        default=2 * 1024 * 1024, ge=1024, alias="INGESTION_MAX_DOCUMENT_BYTES"
+    )
 
     @field_validator("cors_allowed_origins")
     @classmethod
@@ -42,12 +70,29 @@ class WorkerSettings(BaseSettings):
             raise ValueError("Wildcard '*' CORS origin is disallowed")
         return ",".join(origins)
 
-    @field_validator("internal_token", mode="before")
+    @field_validator(
+        "internal_token",
+        "extraction_provider",
+        "extraction_base_url",
+        "extraction_api_key",
+        "extraction_model",
+        mode="before",
+    )
     @classmethod
-    def normalize_empty_token(cls, value: object) -> object:
+    def normalize_empty_optional(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("extraction_base_url")
+    @classmethod
+    def validate_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().rstrip("/")
+        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+            raise ValueError("SALLAVI_EXTRACTION_BASE_URL must start with http:// or https://")
+        return cleaned
 
     def parsed_cors_origins(self) -> list[str]:
         """Returns validated allowed CORS origins as a list."""

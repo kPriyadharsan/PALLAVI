@@ -1,6 +1,5 @@
 """FastAPI entry point and application factory for SALLAVI Python AI Worker."""
 
-import hmac
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -16,6 +15,7 @@ from sallavi_ai_worker.api.router import api_v1_router
 from sallavi_ai_worker.config import WorkerSettings, get_settings
 from sallavi_ai_worker.logging import configure_logging
 from sallavi_ai_worker.schemas.common import ErrorDetail, ErrorResponse
+from sallavi_ai_worker.security import verify_internal_service_token
 from sallavi_ai_worker.services import (
     BgeM3EmbeddingService,
     BgeRerankerService,
@@ -23,6 +23,8 @@ from sallavi_ai_worker.services import (
 )
 
 logger = logging.getLogger("sallavi_ai_worker")
+
+__all__ = ["WorkerServices", "app", "create_app", "verify_internal_service_token"]
 
 
 @dataclass(frozen=True)
@@ -34,22 +36,11 @@ class WorkerServices:
     extraction: MemoryExtractionService
 
 
-def verify_internal_service_token(request: Request) -> None:
-    """Validates internal shared-secret header when configured for Rust <-> Python calls."""
-    settings: WorkerSettings = request.app.state.settings
-    expected = settings.internal_token
-    if expected is None:
-        return
-
-    provided = request.headers.get("x-internal-service-token", "")
-    if not hmac.compare_digest(provided, expected.get_secret_value()):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="invalid internal service credentials",
-        )
-
-
-def create_app(settings: WorkerSettings | None = None) -> FastAPI:
+def create_app(
+    settings: WorkerSettings | None = None,
+    *,
+    extraction_service: MemoryExtractionService | None = None,
+) -> FastAPI:
     """Constructs the FastAPI AI worker application with lazy model services."""
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
@@ -64,18 +55,15 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             model_name=resolved_settings.reranker_model,
             lazy_load=resolved_settings.lazy_load_models,
         ),
-        extraction=MemoryExtractionService(
-            model_name=resolved_settings.extraction_model,
-            lazy_load=resolved_settings.lazy_load_models,
-        ),
+        extraction=extraction_service or MemoryExtractionService.from_settings(resolved_settings),
     )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         logger.info(
-            "SALLAVI AI worker started (lazy_load_models=%s, embedding_model=%s)",
+            "SALLAVI AI worker started (lazy_load_models=%s, extraction_provider=%s)",
             resolved_settings.lazy_load_models,
-            resolved_settings.embedding_model,
+            resolved_settings.extraction_provider or "unconfigured",
         )
         yield
         logger.info("SALLAVI AI worker shutting down")

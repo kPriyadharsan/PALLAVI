@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use sallavi_domain::{
-    MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType, validate_collection_name,
+    MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType, OutboxEvent, OutboxEventId,
+    SourceKind, validate_collection_name,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -36,6 +38,23 @@ pub trait DependencyProbe: Send + Sync {
     async fn check_health(&self) -> DependencyCheckResult;
 }
 
+/// Query parameters for paginated authoritative memory retrieval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListMemoriesQuery {
+    pub memory_type: Option<MemoryType>,
+    pub limit: u32,
+    pub offset: u32,
+}
+
+/// Paginated slice of authoritative [`MemoryRecord`]s.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryPage {
+    pub items: Vec<MemoryRecord>,
+    pub total: u64,
+    pub limit: u32,
+    pub offset: u32,
+}
+
 /// Authoritative persistence contract for [`MemoryRecord`] entities.
 #[async_trait]
 pub trait MemoryRepository: Send + Sync {
@@ -50,6 +69,8 @@ pub trait MemoryRepository: Send + Sync {
         offset: u32,
     ) -> Result<Vec<MemoryRecord>, ApplicationError>;
 
+    async fn list_page(&self, query: ListMemoriesQuery) -> Result<MemoryPage, ApplicationError>;
+
     async fn delete(&self, id: MemoryId) -> Result<bool, ApplicationError>;
 }
 
@@ -62,6 +83,113 @@ pub trait MemorySourceRepository: Send + Sync {
         &self,
         id: MemorySourceId,
     ) -> Result<Option<MemorySource>, ApplicationError>;
+}
+
+/// Durable transactional outbox contract bridging memory mutations to downstream workers.
+#[async_trait]
+pub trait OutboxRepository: Send + Sync {
+    async fn create_event(&self, event: &OutboxEvent) -> Result<(), ApplicationError>;
+
+    async fn fetch_pending(&self, limit: u32) -> Result<Vec<OutboxEvent>, ApplicationError>;
+
+    async fn mark_processed(&self, event_id: OutboxEventId) -> Result<bool, ApplicationError>;
+
+    async fn record_failure(
+        &self,
+        event_id: OutboxEventId,
+        error: &str,
+        retry_at: DateTime<Utc>,
+    ) -> Result<bool, ApplicationError>;
+}
+
+/// Atomic unit-of-work contract ensuring sources, memories, and outbox events commit together.
+#[async_trait]
+pub trait TransactionalMemoryStore: Send + Sync {
+    async fn save_manual_memory(
+        &self,
+        source: Option<&MemorySource>,
+        memory: &MemoryRecord,
+        event: &OutboxEvent,
+    ) -> Result<(), ApplicationError>;
+
+    async fn save_ingested_batch(
+        &self,
+        source: &MemorySource,
+        memories: &[MemoryRecord],
+        events: &[OutboxEvent],
+    ) -> Result<(), ApplicationError>;
+
+    async fn delete_memory_with_event(
+        &self,
+        memory_id: MemoryId,
+        event: &OutboxEvent,
+    ) -> Result<bool, ApplicationError>;
+}
+
+/// Encoded document payload forwarded from Rust to Python text/memory extraction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractionDocumentPayload {
+    pub filename: String,
+    pub mime_type: String,
+    pub content_base64: String,
+}
+
+/// Request sent to the AI memory extraction provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractionRequest {
+    pub source_kind: SourceKind,
+    pub source_ref: String,
+    pub source_title: Option<String>,
+    pub content: Option<String>,
+    pub document: Option<ExtractionDocumentPayload>,
+    pub metadata: Value,
+}
+
+/// Structured memory candidate returned by the AI extraction provider before Rust validation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractionCandidateDto {
+    pub content: String,
+    pub memory_type: String,
+    pub importance: f32,
+    pub confidence: f32,
+    #[serde(default)]
+    pub entities: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// Response returned by an AI extraction provider.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractionResponse {
+    pub provider: String,
+    pub model: String,
+    pub prompt_version: String,
+    #[serde(default)]
+    pub extracted_text_hash: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<ExtractionCandidateDto>,
+}
+
+/// Non-secret availability report for the extraction engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractionHealth {
+    pub configured: bool,
+    pub available: bool,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub prompt_version: Option<String>,
+    pub detail: String,
+}
+
+/// Provider-independent contract for intelligent memory extraction.
+#[async_trait]
+pub trait ExtractionProvider: Send + Sync {
+    async fn extract(
+        &self,
+        request: ExtractionRequest,
+    ) -> Result<ExtractionResponse, ApplicationError>;
+
+    async fn health(&self) -> ExtractionHealth;
 }
 
 /// Similarity metric used by a vector collection.
@@ -201,7 +329,7 @@ pub struct EmbeddingBatchResult {
     pub embeddings: Vec<DenseSparseEmbedding>,
 }
 
-/// Contract for embedding providers (implemented by the Python AI worker adapter in Milestone 02+).
+/// Contract for embedding providers (implemented by the Python AI worker adapter in Milestone 03+).
 #[async_trait]
 pub trait EmbeddingProvider: Send + Sync {
     async fn embed_batch(
@@ -224,7 +352,7 @@ pub struct RerankResult {
     pub score: f32,
 }
 
-/// Contract for semantic reranking providers (implemented in Milestone 02+).
+/// Contract for semantic reranking providers (implemented in Milestone 03+).
 #[async_trait]
 pub trait RerankProvider: Send + Sync {
     async fn rerank(

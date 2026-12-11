@@ -11,6 +11,7 @@ repository.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64 = "0.22.1"
 chrono.workspace = true
 sallavi-application.workspace = true
 sallavi-domain.workspace = true
@@ -23,6 +24,7 @@ tower-http.workspace = true
 tracing.workspace = true
 utoipa.workspace = true
 utoipa-swagger-ui.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

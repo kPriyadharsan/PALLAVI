@@ -80,6 +80,27 @@ impl From<ApplicationError> for ApiError {
                     "vector database unavailable",
                 )
             }
+            ApplicationError::ExtractionNotConfigured(msg) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "extraction_not_configured",
+                msg,
+            ),
+            ApplicationError::ExtractionTimeout(msg) => {
+                Self::new(StatusCode::GATEWAY_TIMEOUT, "extraction_timeout", msg)
+            }
+            ApplicationError::InvalidExtractionResponse(ref msg) => {
+                tracing::error!(error = %msg, "invalid extraction response handled by API");
+                Self::new(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid_extraction_response",
+                    "extraction provider returned an invalid response",
+                )
+            }
+            ApplicationError::UnsupportedMediaType(msg) => Self::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported_media_type",
+                msg,
+            ),
             ApplicationError::ExternalService(ref msg) => {
                 tracing::error!(error = %msg, "external service error handled by API");
                 Self::new(

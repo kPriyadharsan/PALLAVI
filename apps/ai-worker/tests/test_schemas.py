@@ -9,6 +9,7 @@ from sallavi_ai_worker.schemas import (
     EmbedBatchResponse,
     ExtractedMemoryCandidate,
     ExtractMemoriesRequest,
+    ExtractMemoriesResponse,
     RerankRequest,
     SparseVectorPayload,
 )
@@ -59,19 +60,42 @@ def test_embed_response_contract_supports_1024_dim_dense_and_sparse() -> None:
 
 def test_extraction_and_reranking_contracts_enforce_bounds() -> None:
     ext = ExtractMemoriesRequest(
-        source_kind="conversation",
+        source_kind="manual",
         source_ref="conv-001",
         content="User prefers PostgreSQL as authoritative memory store.",
     )
-    assert ext.source_kind == "conversation"
+    assert ext.source_kind == "manual"
+
+    with pytest.raises(ValidationError):
+        ExtractMemoriesRequest(source_kind="manual", source_ref="c1")
+
+    with pytest.raises(ValidationError):
+        ExtractMemoriesRequest(
+            source_kind="manual",
+            source_ref="c1",
+            content="hello",
+            document={"filename": "a.txt", "mime_type": "text/plain", "content_base64": "YQ=="},
+        )
 
     candidate = ExtractedMemoryCandidate(
         memory_type="preference",
         content="User prefers PostgreSQL.",
         importance=0.9,
         confidence=0.95,
+        entities=["PostgreSQL", "postgresql"],
+        tags=["Database", "database"],
     )
     assert candidate.importance == 0.9
+    assert candidate.entities == ["PostgreSQL"]
+    assert candidate.tags == ["Database"]
+
+    response = ExtractMemoriesResponse(
+        provider="mock",
+        model="mock-v1",
+        prompt_version="v1",
+        candidates=[candidate],
+    )
+    assert response.prompt_version == "v1"
 
     with pytest.raises(ValidationError):
         ExtractedMemoryCandidate(

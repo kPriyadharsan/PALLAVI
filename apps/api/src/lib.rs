@@ -7,7 +7,7 @@ pub mod routes;
 pub mod state;
 
 use axum::Router;
-use axum::routing::get;
+use axum::routing::{get, post};
 use sallavi_infrastructure::CorsConfig;
 use std::time::Duration;
 use utoipa::OpenApi;
@@ -15,7 +15,7 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::middleware::apply_http_middleware;
 use crate::openapi::ApiDoc;
-use crate::routes::health;
+use crate::routes::{health, memories};
 use crate::state::AppState;
 
 /// Builds the full versioned Axum router including middleware and OpenAPI/Swagger UI.
@@ -26,7 +26,17 @@ pub fn build_router(
 ) -> Result<Router, sallavi_infrastructure::ConfigError> {
     let api_v1 = Router::new()
         .route("/health/live", get(health::health_live))
-        .route("/health/ready", get(health::health_ready));
+        .route("/health/ready", get(health::health_ready))
+        .route("/ingestion/health", get(memories::ingestion_health))
+        .route(
+            "/memories",
+            post(memories::create_memory).get(memories::list_memories),
+        )
+        .route("/memories/ingest", post(memories::ingest_memories))
+        .route(
+            "/memories/{id}",
+            get(memories::get_memory).delete(memories::delete_memory),
+        );
 
     let router = Router::new()
         .nest("/api/v1", api_v1)

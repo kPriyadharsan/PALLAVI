@@ -1,3 +1,5 @@
+pub mod outbox;
+
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -5,17 +7,21 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sallavi_application::{
     ApplicationError, DependencyCheckResult, DependencyHealthState, DependencyProbe,
-    MemoryRepository, MemorySourceRepository,
+    ListMemoriesQuery, MemoryPage, MemoryRepository, MemorySourceRepository,
+    TransactionalMemoryStore,
 };
 use sallavi_domain::{
-    MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType, SourceKind,
+    MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType, OutboxEvent, SourceKind,
 };
 use serde_json::Value;
 use sqlx::postgres::{PgPoolOptions, PgRow};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::config::DatabaseConfig;
+use crate::postgres::outbox::insert_outbox_event_tx;
+
+pub use outbox::PgOutboxRepository;
 
 /// Establishes an eager PostgreSQL connection pool with explicit sizing and timeouts.
 pub async fn connect_pool(config: &DatabaseConfig) -> Result<PgPool, ApplicationError> {
@@ -118,6 +124,191 @@ impl DependencyProbe for PgHealthProbe {
     }
 }
 
+async fn insert_source_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    source: &MemorySource,
+) -> Result<(), ApplicationError> {
+    sqlx::query(
+        r"
+        INSERT INTO memory_sources (
+            id,
+            source_kind,
+            uri,
+            title,
+            external_ref,
+            metadata,
+            created_at,
+            updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        ",
+    )
+    .bind(source.id.as_uuid())
+    .bind(source.kind.as_str())
+    .bind(source.uri.as_deref())
+    .bind(source.title.as_deref())
+    .bind(source.external_ref.as_deref())
+    .bind(&source.metadata)
+    .bind(source.created_at)
+    .bind(source.updated_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, source_id = %source.id, "failed inserting memory source");
+        ApplicationError::Persistence("failed to persist memory source".to_owned())
+    })?;
+
+    Ok(())
+}
+
+async fn insert_memory_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    memory: &MemoryRecord,
+) -> Result<(), ApplicationError> {
+    sqlx::query(
+        r"
+        INSERT INTO memories (
+            id,
+            memory_type,
+            content,
+            source,
+            source_id,
+            importance,
+            confidence,
+            metadata,
+            created_at,
+            updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        ",
+    )
+    .bind(memory.id.as_uuid())
+    .bind(memory.memory_type.as_str())
+    .bind(memory.content.as_str())
+    .bind(&memory.source)
+    .bind(memory.source_id.map(|id| id.as_uuid()))
+    .bind(memory.importance.value())
+    .bind(memory.confidence.value())
+    .bind(&memory.metadata)
+    .bind(memory.created_at)
+    .bind(memory.updated_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, memory_id = %memory.id, "failed inserting memory record");
+        ApplicationError::Persistence("failed to persist memory record".to_owned())
+    })?;
+
+    Ok(())
+}
+
+/// Atomic PostgreSQL unit-of-work store guaranteeing source, memory, and outbox consistency.
+#[derive(Clone)]
+pub struct PgTransactionalMemoryStore {
+    pool: PgPool,
+}
+
+impl PgTransactionalMemoryStore {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl TransactionalMemoryStore for PgTransactionalMemoryStore {
+    async fn save_manual_memory(
+        &self,
+        source: Option<&MemorySource>,
+        memory: &MemoryRecord,
+        event: &OutboxEvent,
+    ) -> Result<(), ApplicationError> {
+        let mut tx = self.pool.begin().await.map_err(|err| {
+            tracing::error!(error = %err, "failed beginning manual memory transaction");
+            ApplicationError::Persistence("failed to start database transaction".to_owned())
+        })?;
+
+        if let Some(src) = source {
+            insert_source_tx(&mut tx, src).await?;
+        }
+        insert_memory_tx(&mut tx, memory).await?;
+        insert_outbox_event_tx(&mut tx, event).await?;
+
+        tx.commit().await.map_err(|err| {
+            tracing::error!(error = %err, memory_id = %memory.id, "failed committing manual memory transaction");
+            ApplicationError::Persistence("failed to commit memory transaction".to_owned())
+        })?;
+
+        Ok(())
+    }
+
+    async fn save_ingested_batch(
+        &self,
+        source: &MemorySource,
+        memories: &[MemoryRecord],
+        events: &[OutboxEvent],
+    ) -> Result<(), ApplicationError> {
+        if memories.len() != events.len() {
+            return Err(ApplicationError::Configuration(
+                "memories and outbox events count mismatch".to_owned(),
+            ));
+        }
+
+        let mut tx = self.pool.begin().await.map_err(|err| {
+            tracing::error!(error = %err, "failed beginning ingestion transaction");
+            ApplicationError::Persistence("failed to start database transaction".to_owned())
+        })?;
+
+        insert_source_tx(&mut tx, source).await?;
+        for memory in memories {
+            insert_memory_tx(&mut tx, memory).await?;
+        }
+        for event in events {
+            insert_outbox_event_tx(&mut tx, event).await?;
+        }
+
+        tx.commit().await.map_err(|err| {
+            tracing::error!(error = %err, source_id = %source.id, "failed committing ingestion transaction");
+            ApplicationError::Persistence("failed to commit ingestion transaction".to_owned())
+        })?;
+
+        Ok(())
+    }
+
+    async fn delete_memory_with_event(
+        &self,
+        memory_id: MemoryId,
+        event: &OutboxEvent,
+    ) -> Result<bool, ApplicationError> {
+        let mut tx = self.pool.begin().await.map_err(|err| {
+            tracing::error!(error = %err, "failed beginning delete transaction");
+            ApplicationError::Persistence("failed to start database transaction".to_owned())
+        })?;
+
+        let result = sqlx::query("DELETE FROM memories WHERE id = $1")
+            .bind(memory_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, memory_id = %memory_id, "failed deleting memory in transaction");
+                ApplicationError::Persistence("failed to delete memory record".to_owned())
+            })?;
+
+        if result.rows_affected() == 0 {
+            tx.rollback().await.ok();
+            return Ok(false);
+        }
+
+        insert_outbox_event_tx(&mut tx, event).await?;
+
+        tx.commit().await.map_err(|err| {
+            tracing::error!(error = %err, memory_id = %memory_id, "failed committing delete transaction");
+            ApplicationError::Persistence("failed to commit delete transaction".to_owned())
+        })?;
+
+        Ok(true)
+    }
+}
+
 /// Parameterized `SQLx` implementation of [`MemoryRepository`].
 #[derive(Clone)]
 pub struct PgMemoryRepository {
@@ -133,40 +324,15 @@ impl PgMemoryRepository {
 #[async_trait]
 impl MemoryRepository for PgMemoryRepository {
     async fn insert(&self, memory: &MemoryRecord) -> Result<(), ApplicationError> {
-        sqlx::query(
-            r"
-            INSERT INTO memories (
-                id,
-                memory_type,
-                content,
-                source,
-                source_id,
-                importance,
-                confidence,
-                metadata,
-                created_at,
-                updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            ",
-        )
-        .bind(memory.id.as_uuid())
-        .bind(memory.memory_type.as_str())
-        .bind(memory.content.as_str())
-        .bind(&memory.source)
-        .bind(memory.source_id.map(|id| id.as_uuid()))
-        .bind(memory.importance.value())
-        .bind(memory.confidence.value())
-        .bind(&memory.metadata)
-        .bind(memory.created_at)
-        .bind(memory.updated_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| {
-            tracing::error!(error = %err, memory_id = %memory.id, "failed to insert memory");
+        let mut tx = self.pool.begin().await.map_err(|err| {
+            tracing::error!(error = %err, "failed beginning memory insert transaction");
+            ApplicationError::Persistence("failed to start database transaction".to_owned())
+        })?;
+        insert_memory_tx(&mut tx, memory).await?;
+        tx.commit().await.map_err(|err| {
+            tracing::error!(error = %err, memory_id = %memory.id, "failed committing memory insert");
             ApplicationError::Persistence("failed to persist memory record".to_owned())
         })?;
-
         Ok(())
     }
 
@@ -205,67 +371,112 @@ impl MemoryRepository for PgMemoryRepository {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<MemoryRecord>, ApplicationError> {
-        let clamped_limit = i64::from(limit.clamp(1, 500));
-        let safe_offset = i64::from(offset);
+        let page = self
+            .list_page(ListMemoriesQuery {
+                memory_type,
+                limit,
+                offset,
+            })
+            .await?;
+        Ok(page.items)
+    }
 
-        let rows = match memory_type {
-            Some(kind) => {
-                sqlx::query(
-                    r"
-                    SELECT
-                        id,
-                        memory_type,
-                        content,
-                        source,
-                        source_id,
-                        importance,
-                        confidence,
-                        metadata,
-                        created_at,
-                        updated_at
-                    FROM memories
-                    WHERE memory_type = $1
-                    ORDER BY created_at DESC
-                    LIMIT $2 OFFSET $3
-                    ",
-                )
-                .bind(kind.as_str())
-                .bind(clamped_limit)
-                .bind(safe_offset)
-                .fetch_all(&self.pool)
-                .await
-            }
-            None => {
-                sqlx::query(
-                    r"
-                    SELECT
-                        id,
-                        memory_type,
-                        content,
-                        source,
-                        source_id,
-                        importance,
-                        confidence,
-                        metadata,
-                        created_at,
-                        updated_at
-                    FROM memories
-                    ORDER BY created_at DESC
-                    LIMIT $1 OFFSET $2
-                    ",
-                )
-                .bind(clamped_limit)
-                .bind(safe_offset)
-                .fetch_all(&self.pool)
-                .await
-            }
-        }
-        .map_err(|err| {
-            tracing::error!(error = %err, "failed to list recent memories");
-            ApplicationError::Persistence("failed to list memory records".to_owned())
-        })?;
+    async fn list_page(&self, query: ListMemoriesQuery) -> Result<MemoryPage, ApplicationError> {
+        let clamped_limit = query.limit.clamp(1, 100);
+        let limit_i64 = i64::from(clamped_limit);
+        let offset_i64 = i64::from(query.offset);
 
-        rows.iter().map(map_memory_row).collect()
+        let (total_i64, rows) = if let Some(kind) = query.memory_type {
+            let total: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM memories WHERE memory_type = $1")
+                    .bind(kind.as_str())
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|err| {
+                        tracing::error!(error = %err, "failed counting filtered memories");
+                        ApplicationError::Persistence("failed to list memory records".to_owned())
+                    })?;
+
+            let rows = sqlx::query(
+                r"
+                SELECT
+                    id,
+                    memory_type,
+                    content,
+                    source,
+                    source_id,
+                    importance,
+                    confidence,
+                    metadata,
+                    created_at,
+                    updated_at
+                FROM memories
+                WHERE memory_type = $1
+                ORDER BY created_at DESC, id DESC
+                LIMIT $2 OFFSET $3
+                ",
+            )
+            .bind(kind.as_str())
+            .bind(limit_i64)
+            .bind(offset_i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "failed listing filtered memories");
+                ApplicationError::Persistence("failed to list memory records".to_owned())
+            })?;
+
+            (total, rows)
+        } else {
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memories")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "failed counting memories");
+                    ApplicationError::Persistence("failed to list memory records".to_owned())
+                })?;
+
+            let rows = sqlx::query(
+                r"
+                SELECT
+                    id,
+                    memory_type,
+                    content,
+                    source,
+                    source_id,
+                    importance,
+                    confidence,
+                    metadata,
+                    created_at,
+                    updated_at
+                FROM memories
+                ORDER BY created_at DESC, id DESC
+                LIMIT $1 OFFSET $2
+                ",
+            )
+            .bind(limit_i64)
+            .bind(offset_i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "failed listing memories");
+                ApplicationError::Persistence("failed to list memory records".to_owned())
+            })?;
+
+            (total, rows)
+        };
+
+        let items = rows
+            .iter()
+            .map(map_memory_row)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(MemoryPage {
+            items,
+            total: u64::try_from(total_i64).unwrap_or(0),
+            limit: clamped_limit,
+            offset: query.offset,
+        })
     }
 
     async fn delete(&self, id: MemoryId) -> Result<bool, ApplicationError> {
@@ -297,36 +508,15 @@ impl PgMemorySourceRepository {
 #[async_trait]
 impl MemorySourceRepository for PgMemorySourceRepository {
     async fn insert(&self, source: &MemorySource) -> Result<(), ApplicationError> {
-        sqlx::query(
-            r"
-            INSERT INTO memory_sources (
-                id,
-                source_kind,
-                uri,
-                title,
-                external_ref,
-                metadata,
-                created_at,
-                updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-            ",
-        )
-        .bind(source.id.as_uuid())
-        .bind(source.kind.as_str())
-        .bind(source.uri.as_deref())
-        .bind(source.title.as_deref())
-        .bind(source.external_ref.as_deref())
-        .bind(&source.metadata)
-        .bind(source.created_at)
-        .bind(source.updated_at)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| {
-            tracing::error!(error = %err, source_id = %source.id, "failed to insert memory source");
+        let mut tx = self.pool.begin().await.map_err(|err| {
+            tracing::error!(error = %err, "failed beginning source insert transaction");
+            ApplicationError::Persistence("failed to start database transaction".to_owned())
+        })?;
+        insert_source_tx(&mut tx, source).await?;
+        tx.commit().await.map_err(|err| {
+            tracing::error!(error = %err, source_id = %source.id, "failed committing memory source");
             ApplicationError::Persistence("failed to persist memory source".to_owned())
         })?;
-
         Ok(())
     }
 
