@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use pallavi_application::{
     CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase,
-    GetIngestionHealthUseCase, GetMemoryUseCase, IdempotencyStore, IngestMemoryUseCase,
-    ListMemoriesUseCase,
+    GetIndexingHealthUseCase, GetIngestionHealthUseCase, GetMemoryUseCase, IdempotencyStore,
+    IngestMemoryUseCase, ListMemoriesUseCase, ReindexMemoriesUseCase, SearchMemoriesUseCase,
 };
 use pallavi_domain::DEFAULT_MAX_DOCUMENT_BYTES;
 
@@ -20,6 +20,14 @@ pub struct MemoryServices {
     pub max_document_bytes: usize,
 }
 
+/// Container for semantic search, reindexing, and indexing health use cases.
+#[derive(Clone)]
+pub struct SemanticServices {
+    pub search: Arc<SearchMemoriesUseCase>,
+    pub reindex: Arc<ReindexMemoriesUseCase>,
+    pub indexing_health: Arc<GetIndexingHealthUseCase>,
+}
+
 /// Shared immutable application state injected into Axum route handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -27,6 +35,7 @@ pub struct AppState {
     pub service_version: &'static str,
     pub readiness_use_case: Arc<CheckReadinessUseCase>,
     pub memory_services: Option<MemoryServices>,
+    pub semantic_services: Option<SemanticServices>,
 }
 
 impl AppState {
@@ -37,6 +46,7 @@ impl AppState {
             service_version: env!("CARGO_PKG_VERSION"),
             readiness_use_case,
             memory_services: None,
+            semantic_services: None,
         }
     }
 
@@ -50,7 +60,15 @@ impl AppState {
             service_version: env!("CARGO_PKG_VERSION"),
             readiness_use_case,
             memory_services: Some(memory_services),
+            semantic_services: None,
         }
+    }
+
+    /// Attaches Milestone 03 semantic search and indexing use cases.
+    #[must_use]
+    pub fn with_semantic_services(mut self, semantic_services: SemanticServices) -> Self {
+        self.semantic_services = Some(semantic_services);
+        self
     }
 
     /// Returns the configured maximum document/content byte limit.

@@ -2,7 +2,15 @@
 
 from pallavi_ai_worker.services.base import LazyModelService, ModelNotInitializedError
 from pallavi_ai_worker.services.documents import DocumentTextExtractor, UnsupportedDocumentError
-from pallavi_ai_worker.services.embeddings import BgeM3EmbeddingService
+from pallavi_ai_worker.services.embeddings import (
+    BgeM3EmbeddingService,
+    EmbeddingBackend,
+    EmbeddingInferenceError,
+    EmbeddingModelUnavailableError,
+    EmbeddingNotConfiguredError,
+    EmbeddingValidationError,
+    MockEmbeddingBackend,
+)
 from pallavi_ai_worker.services.extraction import (
     ExtractionNotConfiguredError,
     ExtractionProvider,
@@ -20,6 +28,12 @@ __all__ = [
     "BgeM3EmbeddingService",
     "BgeRerankerService",
     "DocumentTextExtractor",
+    "EmbeddingBackend",
+    "EmbeddingInferenceError",
+    "EmbeddingModelUnavailableError",
+    "EmbeddingNotConfiguredError",
+    "EmbeddingValidationError",
+    "MockEmbeddingBackend",
     "ExtractionNotConfiguredError",
     "ExtractionProvider",
     "ExtractionProviderError",

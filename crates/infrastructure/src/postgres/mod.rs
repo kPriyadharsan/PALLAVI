@@ -376,6 +376,39 @@ impl MemoryRepository for PgMemoryRepository {
         row.map(|r| map_memory_row(&r)).transpose()
     }
 
+    async fn find_by_ids(&self, ids: &[MemoryId]) -> Result<Vec<MemoryRecord>, ApplicationError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let uuids: Vec<Uuid> = ids.iter().map(MemoryId::as_uuid).collect();
+        let rows = sqlx::query(
+            r"
+            SELECT
+                id,
+                memory_type,
+                content,
+                source,
+                source_id,
+                importance,
+                confidence,
+                metadata,
+                created_at,
+                updated_at
+            FROM memories
+            WHERE id = ANY($1)
+            ",
+        )
+        .bind(&uuids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, count = uuids.len(), "failed batch querying memories");
+            ApplicationError::Persistence("failed to batch query memory records".to_owned())
+        })?;
+
+        rows.iter().map(map_memory_row).collect()
+    }
+
     async fn list_recent(
         &self,
         memory_type: Option<MemoryType>,

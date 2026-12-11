@@ -3,8 +3,9 @@
 **PALLAVI** is a modular, local-first Personal AI Agent infrastructure engineered with a **Rust (Edition 2024)** core, a **Python 3.12+ FastAPI** AI/ML inference worker, **PostgreSQL** as the authoritative structured memory store, and **Qdrant** as the vector search index.
 
 > **Repository:** <https://github.com/kPriyadharsan/PALLAVI>  
-> **Current Phase:** Milestones 01–02.2 (Foundation, Intelligent Ingestion, Security Hardening & Crash Recovery; Milestone 03 not yet started)  
-> **Architecture Reference:** [docs/architecture.md](docs/architecture.md)
+> **Current Phase:** Milestones 01–03 (Foundation, Intelligent Ingestion, Crash Recovery & Semantic Vector Retrieval)  
+> **Architecture Reference:** [docs/architecture.md](docs/architecture.md)  
+> **Semantic Memory Learning Guide:** [docs/semantic_memory.md](docs/semantic_memory.md)
 
 ---
 
@@ -15,8 +16,8 @@
 | **Domain** | [`crates/domain`](crates/domain) | Pure entities (`MemoryRecord`, `MemorySource`, `MemoryCandidate`, `OutboxEvent`, `ValidatedDocument`), validation rules, deduplication, and `DomainError`. Zero DB or HTTP dependencies. |
 | **Application** | [`crates/application`](crates/application) | Repository ports, `OutboxRepository`, `TransactionalMemoryStore`, `ExtractionProvider`, `VectorStore`, and ingestion/CRUD use cases. |
 | **Infrastructure** | [`crates/infrastructure`](crates/infrastructure) | Env config (with secret redaction), structured tracing, SQLx PostgreSQL stores & migrations, Qdrant gRPC adapter, and AI worker HTTP client. |
-| **Rust API** | [`apps/api`](apps/api) | Axum HTTP server (`/api/v1/health/*`, `/api/v1/memories*`, `/api/v1/ingestion/health`), Tower middleware, centralized error handling, and Utoipa OpenAPI/Swagger UI. |
-| **Python AI Worker** | [`apps/ai-worker`](apps/ai-worker) | Independent FastAPI service with versioned extraction prompts (`llm/prompts/`), OpenAI-compatible structured JSON extraction, and safe document text extraction (`txt`, `md`, text `pdf`). |
+| **Rust API** | [`apps/api`](apps/api) | Axum HTTP server (`/api/v1/health/*`, `/api/v1/memories*`, `/api/v1/memories/search`, `/api/v1/memories/reindex`, `/api/v1/ingestion/health`, `/api/v1/indexing/health`), background outbox indexer, Tower middleware, and Utoipa OpenAPI/Swagger UI. |
+| **Python AI Worker** | [`apps/ai-worker`](apps/ai-worker) | Independent FastAPI service with versioned extraction prompts (`llm/prompts/`), OpenAI-compatible structured JSON extraction, safe document text extraction (`txt`, `md`, text `pdf`), and lazy `BAAI/bge-m3` dense + sparse embeddings (`/api/v1/embeddings`). |
 | **Migrations** | [`infrastructure/postgres/migrations`](infrastructure/postgres/migrations) | Authoritative SQLx migrations (`memory_sources`, `memories`, `outbox_events`, indexes, constraints, and triggers). |
 
 ---
@@ -222,6 +223,66 @@ Invoke-RestMethod -Method Delete "http://127.0.0.1:8080/api/v1/memories/$($creat
 
 ---
 
+## Semantic Memory & Hybrid Vector Retrieval (Milestone 03)
+
+PALLAVI indexes PostgreSQL memories asynchronously into Qdrant using a hybrid representation (`dense` 1024-dim semantic vectors + `sparse` lexical weights) powered by **`BAAI/bge-m3`** in Python and **Reciprocal Rank Fusion (RRF)** in Rust.
+
+- **PostgreSQL remains authoritative**: Search results always hydrate canonical `MemoryRecord` rows from PostgreSQL and ignore deleted/missing records.
+- **No fake embeddings**: If `FlagEmbedding`/`torch` or `BAAI/bge-m3` weights are not installed, manual memory CRUD continues working and `GET /api/v1/indexing/health` / `GET http://127.0.0.1:8090/api/v1/embeddings/health` honestly report `not_installed`, `not_downloaded`, or `unconfigured`.
+- **Learning Guide**: See [`docs/semantic_memory.md`](docs/semantic_memory.md) for a plain-language walkthrough of dense vs. sparse embeddings, BGE-M3, RRF, outbox indexing, and reindexing.
+
+### Optional Local BGE-M3 Model Setup (CPU-First)
+
+Ordinary development and offline tests do **not** require `BAAI/bge-m3` weights. When you are ready to enable real semantic embeddings on CPU (or CUDA GPU by setting `PALLAVI_EMBEDDING_DEVICE=cuda`):
+
+```powershell
+# 1. Install optional embedding dependencies into the existing .venv
+.\.venv\Scripts\python.exe -m pip install -e "./apps/ai-worker[embeddings]"
+
+# 2. Configure .env (default is CPU-first local BGE-M3)
+# PALLAVI_EMBEDDING_PROVIDER=bge_m3
+# PALLAVI_EMBEDDING_MODEL=BAAI/bge-m3
+# PALLAVI_EMBEDDING_DEVICE=cpu
+# PALLAVI_EMBEDDING_MODEL_PATH=   # optional local directory if pre-downloaded
+
+# 3. Explicitly pre-download weights (approx. 2.2 GB) before starting the worker
+.\.venv\Scripts\python.exe -c "from FlagEmbedding import BGEM3FlagModel; BGEM3FlagModel('BAAI/bge-m3', use_fp16=False)"
+```
+
+### Semantic Search, Reindex & Indexing Health Examples
+
+```powershell
+# Inspect combined Rust + Python + Qdrant + Outbox indexing health
+Invoke-RestMethod "http://127.0.0.1:8080/api/v1/indexing/health"
+
+# Hybrid semantic search (dense + sparse fused with RRF, hydrated from PostgreSQL)
+$searchBody = @{
+    query       = "What databases does PALLAVI use for memories and vectors?"
+    limit       = 10
+    memory_type = "fact"
+} | ConvertTo-Json
+
+Invoke-RestMethod `
+    -Method Post `
+    -Uri "http://127.0.0.1:8080/api/v1/memories/search" `
+    -ContentType "application/json" `
+    -Body $searchBody
+
+# Safe, resumable reindex (MissingOnly or Full, optional failed/dead_letter outbox requeue)
+$reindexBody = @{
+    mode                    = "missing_only"
+    reprocess_failed_outbox = $true
+} | ConvertTo-Json
+
+Invoke-RestMethod `
+    -Method Post `
+    -Uri "http://127.0.0.1:8080/api/v1/memories/reindex" `
+    -ContentType "application/json" `
+    -Body $reindexBody
+```
+
+---
+
 ## Verification & Tests
 
 Run all formatting, Clippy, Rust unit/API tests, and Python tests:
@@ -240,10 +301,17 @@ cargo test --workspace
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-Run live PostgreSQL integration tests (requires running Docker Compose PostgreSQL and `.env`):
+Run live PostgreSQL and Qdrant integration tests (requires running Docker Compose PostgreSQL/Qdrant and `.env`):
 
 ```powershell
+# PostgreSQL ingestion, outbox leases & crash recovery tests
 cargo test -p pallavi-infrastructure --test postgres_ingestion -- --ignored
+
+# Live PostgreSQL + Qdrant hybrid indexing, RRF search, reindex & deletion test (uses deterministic 1024-dim vectors)
+cargo test -p pallavi-infrastructure --test qdrant_semantic -- --ignored
+
+# Real BAAI/bge-m3 semantic test (ONLY after installing .[embeddings] & downloading BAAI/bge-m3 weights + running AI worker)
+cargo test -p pallavi-infrastructure --test real_bge_m3 -- --ignored
 ```
 
 ---
@@ -272,3 +340,5 @@ docker compose down
 - **PostgreSQL health-check failure**: Inspect logs with `docker compose logs postgres`. If you changed `POSTGRES_USER`, `POSTGRES_DB`, or `POSTGRES_PASSWORD` after first initialization, PostgreSQL keeps the original volume credentials — revert `.env` to match or intentionally reset the local volume.
 - **Port conflicts (`5432`, `6333`, `6334`, `8080`, `8090`)**: Check what is listening with `Get-NetTCPConnection -LocalPort 5432,6333,6334,8080,8090 -ErrorAction SilentlyContinue` and stop the conflicting service or adjust the port in `.env`.
 - **Database connection failures**: Verify `docker compose ps` shows `healthy`, confirm `POSTGRES_HOST=127.0.0.1` and `POSTGRES_PORT=5432` in `.env`, and ensure `DATABASE_URL` is either commented out or matches `POSTGRES_PASSWORD`.
+- **Embedding model unavailable (`not_installed` / `not_downloaded`)**: Ordinary tests mock embeddings and do not download `BAAI/bge-m3`. To enable real local inference, install `.\.venv\Scripts\python.exe -m pip install -e "./apps/ai-worker[embeddings]"` and download the weights explicitly; manual memory CRUD still works without it.
+- **Qdrant authentication / connection errors**: Ensure `docker compose up -d --wait` is healthy on `127.0.0.1:6333-6334`. If `QDRANT_API_KEY` is blank in `.env`, `docker-compose.yml` unsets `QDRANT__SERVICE__API_KEY` automatically inside the container so local unauthenticated gRPC/HTTP works cleanly.

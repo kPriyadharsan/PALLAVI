@@ -63,6 +63,17 @@ pub trait MemoryRepository: Send + Sync {
 
     async fn find_by_id(&self, id: MemoryId) -> Result<Option<MemoryRecord>, ApplicationError>;
 
+    /// Batch-fetches authoritative memory records by ID (missing/deleted IDs are omitted).
+    async fn find_by_ids(&self, ids: &[MemoryId]) -> Result<Vec<MemoryRecord>, ApplicationError> {
+        let mut results = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(mem) = self.find_by_id(id).await? {
+                results.push(mem);
+            }
+        }
+        Ok(results)
+    }
+
     async fn list_recent(
         &self,
         memory_type: Option<MemoryType>,
@@ -91,6 +102,16 @@ pub trait MemorySourceRepository: Send + Sync {
 pub struct OutboxRecoveryReport {
     pub recovered_for_retry: u64,
     pub moved_to_dead_letter: u64,
+}
+
+/// Queue depth counters across all transactional outbox states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OutboxStats {
+    pub pending: u64,
+    pub processing: u64,
+    pub processed: u64,
+    pub failed: u64,
+    pub dead_letter: u64,
 }
 
 /// Durable transactional outbox contract bridging memory mutations to downstream workers.
@@ -126,6 +147,17 @@ pub trait OutboxRepository: Send + Sync {
         error: &str,
         retry_at: DateTime<Utc>,
     ) -> Result<OutboxStatus, ApplicationError>;
+
+    /// Returns aggregate counts of outbox events grouped by status.
+    async fn stats(&self) -> Result<OutboxStats, ApplicationError> {
+        Ok(OutboxStats::default())
+    }
+
+    /// Requeues `failed` and `dead_letter` events back to `pending` for manual recovery.
+    async fn requeue_failed_and_dead_letter(&self, limit: u32) -> Result<u64, ApplicationError> {
+        let _ = limit;
+        Ok(0)
+    }
 }
 
 /// Fenced lease token proving ownership of an in-flight idempotent HTTP request.
@@ -330,6 +362,23 @@ pub struct VectorUpsertPoint {
     pub payload: HashMap<String, Value>,
 }
 
+/// Optional metadata filter supported by Qdrant payload fields derived from [`MemoryRecord`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorFilter {
+    pub memory_type: Option<MemoryType>,
+    pub source: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// Non-destructive inspection report for a vector collection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorCollectionStatus {
+    pub collection_name: String,
+    pub exists: bool,
+    pub points_count: Option<u64>,
+    pub detail: String,
+}
+
 /// Hybrid or dense vector similarity query parameters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VectorSearchQuery {
@@ -338,6 +387,8 @@ pub struct VectorSearchQuery {
     pub sparse_vector: Option<SparseVectorData>,
     pub limit: u64,
     pub score_threshold: Option<f32>,
+    #[serde(default)]
+    pub filter: Option<VectorFilter>,
 }
 
 /// Vector similarity result mapped back to an authoritative [`MemoryId`].
@@ -368,6 +419,67 @@ pub trait VectorStore: Send + Sync {
         &self,
         query: VectorSearchQuery,
     ) -> Result<Vec<VectorSearchHit>, ApplicationError>;
+
+    /// Searches the named dense vector space with optional metadata filtering.
+    async fn search_dense(
+        &self,
+        collection_name: &str,
+        dense_vector: Vec<f32>,
+        limit: u64,
+        filter: Option<&VectorFilter>,
+        score_threshold: Option<f32>,
+    ) -> Result<Vec<VectorSearchHit>, ApplicationError> {
+        self.search(VectorSearchQuery {
+            collection_name: collection_name.to_owned(),
+            dense_vector,
+            sparse_vector: None,
+            limit,
+            score_threshold,
+            filter: filter.cloned(),
+        })
+        .await
+    }
+
+    /// Searches the named sparse lexical vector space with optional metadata filtering.
+    async fn search_sparse(
+        &self,
+        collection_name: &str,
+        sparse_vector: SparseVectorData,
+        limit: u64,
+        filter: Option<&VectorFilter>,
+        score_threshold: Option<f32>,
+    ) -> Result<Vec<VectorSearchHit>, ApplicationError> {
+        let _ = (
+            collection_name,
+            sparse_vector,
+            limit,
+            filter,
+            score_threshold,
+        );
+        Ok(Vec::new())
+    }
+
+    /// Inspects whether `collection_name` exists and reports indexed point count.
+    async fn collection_status(
+        &self,
+        collection_name: &str,
+    ) -> Result<VectorCollectionStatus, ApplicationError> {
+        Ok(VectorCollectionStatus {
+            collection_name: collection_name.to_owned(),
+            exists: false,
+            points_count: None,
+            detail: "status probe not implemented".to_owned(),
+        })
+    }
+
+    /// Lists all memory IDs currently indexed in `collection_name` for drift detection.
+    async fn list_point_ids(
+        &self,
+        collection_name: &str,
+    ) -> Result<Vec<MemoryId>, ApplicationError> {
+        let _ = collection_name;
+        Ok(Vec::new())
+    }
 
     /// Deletes a point associated with `memory_id` from `collection_name`.
     async fn delete_by_memory_id(
@@ -400,6 +512,20 @@ pub struct EmbeddingBatchResult {
     pub embeddings: Vec<DenseSparseEmbedding>,
 }
 
+/// Non-secret availability report for the embedding engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingHealth {
+    pub configured: bool,
+    pub available: bool,
+    pub status: String,
+    pub provider: Option<String>,
+    pub model: String,
+    pub device: String,
+    pub dimension: usize,
+    pub model_path: Option<String>,
+    pub detail: String,
+}
+
 /// Contract for embedding providers (implemented by the Python AI worker adapter in Milestone 03+).
 #[async_trait]
 pub trait EmbeddingProvider: Send + Sync {
@@ -407,6 +533,8 @@ pub trait EmbeddingProvider: Send + Sync {
         &self,
         inputs: Vec<EmbeddingInput>,
     ) -> Result<EmbeddingBatchResult, ApplicationError>;
+
+    async fn health(&self) -> EmbeddingHealth;
 }
 
 /// Candidate passage passed into reranking.

@@ -1,5 +1,8 @@
 """Pydantic contracts for dense + sparse embedding generation (BAAI/bge-m3)."""
 
+import math
+from typing import Any
+
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
@@ -39,11 +42,13 @@ class SparseVectorPayload(BaseModel):
     values: list[float] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def validate_aligned_lengths(self) -> "SparseVectorPayload":
+    def validate_aligned_lengths_and_finiteness(self) -> "SparseVectorPayload":
         if len(self.indices) != len(self.values):
             raise ValueError("sparse indices and values must have equal length")
         if any(idx < 0 for idx in self.indices):
             raise ValueError("sparse vector indices must be non-negative")
+        if any(not math.isfinite(val) for val in self.values):
+            raise ValueError("sparse vector values must be finite numbers")
         return self
 
 
@@ -54,6 +59,13 @@ class DenseSparseEmbeddingItem(BaseModel):
     dense: list[float] = Field(default_factory=list)
     sparse: SparseVectorPayload | None = None
 
+    @field_validator("dense")
+    @classmethod
+    def validate_finite_dense(cls, values: list[float]) -> list[float]:
+        if any(not math.isfinite(v) for v in values):
+            raise ValueError("dense vector values must be finite numbers")
+        return values
+
 
 class EmbedBatchResponse(BaseModel):
     """Batch embedding response contract."""
@@ -61,3 +73,18 @@ class EmbedBatchResponse(BaseModel):
     model: str
     dimension: int = Field(ge=1)
     embeddings: list[DenseSparseEmbeddingItem]
+    representation: dict[str, Any] = Field(default_factory=dict)
+
+
+class EmbeddingHealthResponse(BaseModel):
+    """Non-secret status report for the BGE-M3 embedding service."""
+
+    configured: bool
+    available: bool
+    status: str
+    provider: str | None = None
+    model: str
+    device: str
+    dimension: int = Field(ge=1)
+    model_path: str | None = None
+    detail: str

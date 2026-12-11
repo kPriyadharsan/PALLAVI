@@ -135,6 +135,15 @@ pub struct IngestionConfig {
     pub max_document_bytes: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct IndexingConfig {
+    pub outbox_worker_enabled: bool,
+    pub outbox_poll_interval: Duration,
+    pub outbox_batch_size: u32,
+    pub outbox_lease_duration: Duration,
+    pub rrf_k: u32,
+}
+
 /// Validated runtime configuration loaded from `.env` and process environment variables.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -146,6 +155,7 @@ pub struct AppConfig {
     pub qdrant: QdrantConfig,
     pub ai_worker: AiWorkerConfig,
     pub ingestion: IngestionConfig,
+    pub indexing: IndexingConfig,
 }
 
 impl AppConfig {
@@ -194,6 +204,7 @@ impl AppConfig {
         let qdrant = parse_qdrant_config(&lookup)?;
         let ai_worker = parse_ai_worker_config(&lookup)?;
         let ingestion = parse_ingestion_config(&lookup)?;
+        let indexing = parse_indexing_config(&lookup)?;
 
         if matches!(environment, Environment::Staging | Environment::Production)
             && ai_worker.internal_token.is_none()
@@ -210,6 +221,7 @@ impl AppConfig {
             qdrant,
             ai_worker,
             ingestion,
+            indexing,
         })
     }
 }
@@ -520,6 +532,38 @@ where
     })?;
 
     Ok(IngestionConfig { max_document_bytes })
+}
+
+fn parse_indexing_config<F>(lookup: &F) -> Result<IndexingConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let outbox_worker_enabled =
+        parse_bool_or_default(lookup, "PALLAVI_OUTBOX_WORKER_ENABLED", true)?;
+    let poll_secs = parse_positive_u64_or_default(lookup, "PALLAVI_OUTBOX_POLL_INTERVAL_SECS", 2)?;
+    let batch_size = parse_u32_or_default(lookup, "PALLAVI_OUTBOX_BATCH_SIZE", 25)?;
+    if batch_size == 0 || batch_size > 200 {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_OUTBOX_BATCH_SIZE",
+            reason: "must be between 1 and 200".to_owned(),
+        });
+    }
+    let lease_secs = parse_positive_u64_or_default(lookup, "PALLAVI_OUTBOX_LEASE_SECS", 30)?;
+    let rrf_k = parse_u32_or_default(lookup, "PALLAVI_RRF_K", 60)?;
+    if rrf_k == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_RRF_K",
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+
+    Ok(IndexingConfig {
+        outbox_worker_enabled,
+        outbox_poll_interval: Duration::from_secs(poll_secs),
+        outbox_batch_size: batch_size,
+        outbox_lease_duration: Duration::from_secs(lease_secs),
+        rrf_k,
+    })
 }
 
 #[cfg(test)]

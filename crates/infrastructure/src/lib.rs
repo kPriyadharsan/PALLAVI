@@ -12,7 +12,7 @@ pub mod telemetry;
 pub use ai_worker::HttpAiWorkerClient;
 pub use config::{
     AiWorkerConfig, AppConfig, ConfigError, CorsConfig, DatabaseConfig, Environment,
-    IngestionConfig, LogFormat, QdrantConfig, RedactedString, ServerConfig,
+    IndexingConfig, IngestionConfig, LogFormat, QdrantConfig, RedactedString, ServerConfig,
 };
 pub use postgres::{
     PgHealthProbe, PgIdempotencyStore, PgMemoryRepository, PgMemorySourceRepository,
@@ -20,4 +20,5 @@ pub use postgres::{
     run_migrations,
 };
 pub use qdrant::{QdrantHealthProbe, QdrantVectorStore};
+pub use sqlx::PgPool;
 pub use telemetry::init_tracing;

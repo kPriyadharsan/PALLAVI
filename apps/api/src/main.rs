@@ -3,18 +3,19 @@ use std::sync::Arc;
 use anyhow::Context;
 use pallavi_application::{
     CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase, DependencyProbe,
-    EnsureVectorCollectionUseCase, GetIngestionHealthUseCase, GetMemoryUseCase,
-    IngestMemoryUseCase, ListMemoriesUseCase,
+    EnsureVectorCollectionUseCase, GetIndexingHealthUseCase, GetIngestionHealthUseCase,
+    GetMemoryUseCase, IngestMemoryUseCase, ListMemoriesUseCase, ProcessOutboxBatchUseCase,
+    ReindexMemoriesUseCase, SearchMemoriesUseCase,
 };
 use pallavi_infrastructure::{
     AppConfig, HttpAiWorkerClient, PgHealthProbe, PgIdempotencyStore, PgMemoryRepository,
-    PgTransactionalMemoryStore, QdrantHealthProbe, QdrantVectorStore, connect_pool,
-    connect_pool_lazy, init_tracing, run_migrations,
+    PgOutboxRepository, PgTransactionalMemoryStore, QdrantHealthProbe, QdrantVectorStore,
+    connect_pool, connect_pool_lazy, init_tracing, run_migrations,
 };
 use tokio::net::TcpListener;
 
 use pallavi_api::build_router;
-use pallavi_api::state::{AppState, MemoryServices};
+use pallavi_api::state::{AppState, MemoryServices, SemanticServices};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -64,30 +65,28 @@ async fn main() -> anyhow::Result<()> {
             .context("failed initializing AI worker HTTP client")?,
     );
     let memory_repo = Arc::new(PgMemoryRepository::new(pg_pool.clone()));
-    let transactional_store = Arc::new(PgTransactionalMemoryStore::new(pg_pool.clone()));
-    let idempotency_store = Arc::new(PgIdempotencyStore::new(pg_pool.clone()));
+    let outbox_repo = Arc::new(PgOutboxRepository::new(pg_pool.clone()));
+    let app_state = build_app_state(
+        &config,
+        pg_pool,
+        &qdrant_store,
+        ai_worker.clone(),
+        memory_repo.clone(),
+        outbox_repo.clone(),
+    );
 
-    let memory_services = MemoryServices {
-        create_manual: Arc::new(CreateManualMemoryUseCase::new(transactional_store.clone())),
-        ingest: Arc::new(IngestMemoryUseCase::new(
-            ai_worker.clone(),
-            transactional_store.clone(),
-            config.ingestion.max_document_bytes,
-        )),
-        get: Arc::new(GetMemoryUseCase::new(memory_repo.clone())),
-        list: Arc::new(ListMemoriesUseCase::new(memory_repo.clone())),
-        delete: Arc::new(DeleteMemoryUseCase::new(memory_repo, transactional_store)),
-        ingestion_health: Arc::new(GetIngestionHealthUseCase::new(ai_worker)),
-        idempotency: Some(idempotency_store),
-        max_document_bytes: config.ingestion.max_document_bytes,
-    };
-
-    let probes: Vec<Arc<dyn DependencyProbe>> = vec![
-        Arc::new(PgHealthProbe::new(pg_pool, config.database.connect_timeout)),
-        Arc::new(QdrantHealthProbe::new((*qdrant_store).clone())),
-    ];
-    let readiness_use_case = Arc::new(CheckReadinessUseCase::new(probes));
-    let app_state = AppState::with_memory_services(readiness_use_case, memory_services);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let outbox_worker_handle = config.indexing.outbox_worker_enabled.then(|| {
+        spawn_outbox_worker(
+            outbox_repo,
+            memory_repo,
+            ai_worker,
+            qdrant_store,
+            config.qdrant.collection_spec.clone(),
+            &config.indexing,
+            shutdown_rx,
+        )
+    });
 
     let router = build_router(app_state, &config.cors, config.server.request_timeout)
         .context("failed building Axum HTTP router")?;
@@ -112,8 +111,130 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("HTTP server terminated with error")?;
 
+    let _ = shutdown_tx.send(true);
+    if let Some(handle) = outbox_worker_handle {
+        let _ = handle.await;
+    }
+
     tracing::info!("PALLAVI API shutdown complete");
     Ok(())
+}
+
+fn build_app_state(
+    config: &AppConfig,
+    pg_pool: pallavi_infrastructure::PgPool,
+    qdrant_store: &Arc<QdrantVectorStore>,
+    ai_worker: Arc<HttpAiWorkerClient>,
+    memory_repo: Arc<PgMemoryRepository>,
+    outbox_repo: Arc<PgOutboxRepository>,
+) -> AppState {
+    let transactional_store = Arc::new(PgTransactionalMemoryStore::new(pg_pool.clone()));
+    let idempotency_store = Arc::new(PgIdempotencyStore::new(pg_pool.clone()));
+
+    let memory_services = MemoryServices {
+        create_manual: Arc::new(CreateManualMemoryUseCase::new(transactional_store.clone())),
+        ingest: Arc::new(IngestMemoryUseCase::new(
+            ai_worker.clone(),
+            transactional_store.clone(),
+            config.ingestion.max_document_bytes,
+        )),
+        get: Arc::new(GetMemoryUseCase::new(memory_repo.clone())),
+        list: Arc::new(ListMemoriesUseCase::new(memory_repo.clone())),
+        delete: Arc::new(DeleteMemoryUseCase::new(
+            memory_repo.clone(),
+            transactional_store,
+        )),
+        ingestion_health: Arc::new(GetIngestionHealthUseCase::new(ai_worker.clone())),
+        idempotency: Some(idempotency_store),
+        max_document_bytes: config.ingestion.max_document_bytes,
+    };
+
+    let semantic_services = SemanticServices {
+        search: Arc::new(SearchMemoriesUseCase::new(
+            ai_worker.clone(),
+            qdrant_store.clone(),
+            memory_repo.clone(),
+            config.qdrant.collection_spec.clone(),
+            config.indexing.rrf_k,
+        )),
+        reindex: Arc::new(ReindexMemoriesUseCase::new(
+            memory_repo,
+            outbox_repo.clone(),
+            ai_worker.clone(),
+            qdrant_store.clone(),
+            config.qdrant.collection_spec.clone(),
+            config.indexing.outbox_batch_size,
+        )),
+        indexing_health: Arc::new(GetIndexingHealthUseCase::new(
+            ai_worker,
+            qdrant_store.clone(),
+            outbox_repo,
+            config.qdrant.collection_spec.collection_name.clone(),
+        )),
+    };
+
+    let probes: Vec<Arc<dyn DependencyProbe>> = vec![
+        Arc::new(PgHealthProbe::new(pg_pool, config.database.connect_timeout)),
+        Arc::new(QdrantHealthProbe::new(qdrant_store.as_ref().clone())),
+    ];
+    let readiness_use_case = Arc::new(CheckReadinessUseCase::new(probes));
+    AppState::with_memory_services(readiness_use_case, memory_services)
+        .with_semantic_services(semantic_services)
+}
+
+fn spawn_outbox_worker(
+    outbox_repo: Arc<PgOutboxRepository>,
+    memory_repo: Arc<PgMemoryRepository>,
+    ai_worker: Arc<HttpAiWorkerClient>,
+    qdrant_store: Arc<QdrantVectorStore>,
+    collection_spec: pallavi_application::VectorCollectionSpec,
+    indexing: &pallavi_infrastructure::IndexingConfig,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let worker_id = format!("pallavi-api-outbox-{}", uuid::Uuid::new_v4());
+    let processor = ProcessOutboxBatchUseCase::new(
+        outbox_repo,
+        memory_repo,
+        ai_worker,
+        qdrant_store,
+        collection_spec,
+        worker_id,
+        indexing.outbox_lease_duration,
+        indexing.outbox_batch_size,
+    );
+    let poll_interval = indexing.outbox_poll_interval;
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = tokio::time::sleep(poll_interval) => {}
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            match processor.process_once().await {
+                Ok(report) if report.claimed > 0 => {
+                    tracing::info!(
+                        claimed = report.claimed,
+                        indexed = report.indexed,
+                        deleted = report.deleted,
+                        skipped_deleted = report.skipped_deleted,
+                        failed = report.failed,
+                        "processed outbox indexing batch"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "outbox indexing batch failed");
+                }
+            }
+        }
+    })
 }
 
 async fn shutdown_signal() {

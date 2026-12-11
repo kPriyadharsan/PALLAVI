@@ -12,6 +12,7 @@ from pallavi_ai_worker.schemas.embeddings import (
     DenseSparseEmbeddingItem,
     EmbedBatchRequest,
     EmbedBatchResponse,
+    EmbeddingHealthResponse,
     EmbeddingInputItem,
     SparseVectorPayload,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "DenseSparseEmbeddingItem",
     "EmbedBatchRequest",
     "EmbedBatchResponse",
+    "EmbeddingHealthResponse",
     "EmbeddingInputItem",
     "ErrorDetail",
     "ErrorResponse",

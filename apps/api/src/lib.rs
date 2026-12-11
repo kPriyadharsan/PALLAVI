@@ -17,7 +17,7 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::middleware::apply_http_middleware;
 use crate::openapi::ApiDoc;
-use crate::routes::{health, memories};
+use crate::routes::{health, memories, semantic};
 use crate::state::AppState;
 
 /// Builds the full versioned Axum router including middleware and OpenAPI/Swagger UI.
@@ -32,11 +32,14 @@ pub fn build_router(
         .route("/health/live", get(health::health_live))
         .route("/health/ready", get(health::health_ready))
         .route("/ingestion/health", get(memories::ingestion_health))
+        .route("/indexing/health", get(semantic::indexing_health))
         .route(
             "/memories",
             post(memories::create_memory).get(memories::list_memories),
         )
         .route("/memories/ingest", post(memories::ingest_memories))
+        .route("/memories/search", post(semantic::search_memories))
+        .route("/memories/reindex", post(semantic::reindex_memories))
         .route(
             "/memories/{id}",
             get(memories::get_memory).delete(memories::delete_memory),

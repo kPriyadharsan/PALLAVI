@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use pallavi_application::{
-    ApplicationError, EmbeddingBatchResult, EmbeddingInput, EmbeddingProvider, ExtractionHealth,
-    ExtractionProvider, ExtractionRequest, ExtractionResponse,
+    ApplicationError, EmbeddingBatchResult, EmbeddingHealth, EmbeddingInput, EmbeddingProvider,
+    ExtractionHealth, ExtractionProvider, ExtractionRequest, ExtractionResponse,
 };
 use pallavi_domain::DomainError;
 use reqwest::{Client, StatusCode};
@@ -23,6 +23,8 @@ pub struct HttpAiWorkerClient {
 #[derive(Serialize)]
 struct EmbedBatchPayload {
     inputs: Vec<EmbeddingInput>,
+    return_dense: bool,
+    return_sparse: bool,
 }
 
 #[derive(Deserialize)]
@@ -322,30 +324,130 @@ impl EmbeddingProvider for HttpAiWorkerClient {
         inputs: Vec<EmbeddingInput>,
     ) -> Result<EmbeddingBatchResult, ApplicationError> {
         let url = format!("{}/api/v1/embeddings", self.base_url);
-        let mut req = self.http.post(&url).json(&EmbedBatchPayload { inputs });
+        let mut req = self.http.post(&url).json(&EmbedBatchPayload {
+            inputs,
+            return_dense: true,
+            return_sparse: true,
+        });
         if let Some(token) = &self.internal_token {
             req = req.header("x-internal-service-token", token);
         }
 
         let response = req.send().await.map_err(|err| {
             tracing::error!(error = %err, "AI worker embed request failed");
-            ApplicationError::ExternalService("AI worker request failed".to_owned())
+            ApplicationError::ExternalService("AI worker embedding request failed".to_owned())
         })?;
 
-        if !response.status().is_success() {
-            return Err(ApplicationError::ExternalService(format!(
-                "AI worker embedding endpoint returned HTTP {}",
-                response.status()
-            )));
+        let status = response.status();
+        if status.is_success() {
+            return response
+                .json::<EmbeddingBatchResult>()
+                .await
+                .map_err(|err| {
+                    tracing::error!(error = %err, "failed parsing AI worker embedding response");
+                    ApplicationError::ExternalService(
+                        "invalid AI worker embedding response payload".to_owned(),
+                    )
+                });
         }
 
-        response
-            .json::<EmbeddingBatchResult>()
+        let detail = response
+            .json::<WorkerErrorEnvelope>()
             .await
-            .map_err(|err| {
-                tracing::error!(error = %err, "failed parsing AI worker embedding response");
-                ApplicationError::ExternalService("invalid AI worker response payload".to_owned())
-            })
+            .ok()
+            .and_then(|env| env.error)
+            .and_then(|d| d.message)
+            .unwrap_or_else(|| format!("AI worker embedding endpoint returned HTTP {status}"));
+        Err(ApplicationError::ExternalService(detail))
+    }
+
+    async fn health(&self) -> EmbeddingHealth {
+        if let Some(err_health) = self.check_worker_readiness().await {
+            return EmbeddingHealth {
+                configured: false,
+                available: false,
+                status: err_health.status,
+                provider: None,
+                model: "BAAI/bge-m3".to_owned(),
+                device: "unknown".to_owned(),
+                dimension: 1024,
+                model_path: None,
+                detail: err_health.detail,
+            };
+        }
+
+        let url = format!("{}/api/v1/embeddings/health", self.base_url);
+        let mut req = self.http.get(&url).timeout(Duration::from_secs(5));
+        if let Some(token) = &self.internal_token {
+            req = req.header("x-internal-service-token", token);
+        }
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<EmbeddingHealth>()
+                .await
+                .unwrap_or_else(|_| EmbeddingHealth {
+                    configured: false,
+                    available: false,
+                    status: "worker_error".to_owned(),
+                    provider: None,
+                    model: "BAAI/bge-m3".to_owned(),
+                    device: "unknown".to_owned(),
+                    dimension: 1024,
+                    model_path: None,
+                    detail: "AI worker returned invalid embedding health payload".to_owned(),
+                }),
+            Ok(resp)
+                if matches!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) =>
+            {
+                EmbeddingHealth {
+                    configured: false,
+                    available: false,
+                    status: "worker_auth_failed".to_owned(),
+                    provider: None,
+                    model: "BAAI/bge-m3".to_owned(),
+                    device: "unknown".to_owned(),
+                    dimension: 1024,
+                    model_path: None,
+                    detail: format!(
+                        "AI worker internal authentication failed (HTTP {})",
+                        resp.status()
+                    ),
+                }
+            }
+            Ok(resp) => EmbeddingHealth {
+                configured: false,
+                available: false,
+                status: "worker_error".to_owned(),
+                provider: None,
+                model: "BAAI/bge-m3".to_owned(),
+                device: "unknown".to_owned(),
+                dimension: 1024,
+                model_path: None,
+                detail: format!("AI worker embedding health returned HTTP {}", resp.status()),
+            },
+            Err(err) => {
+                let status = if err.is_timeout() && !err.is_connect() {
+                    "worker_timeout"
+                } else {
+                    "worker_unreachable"
+                };
+                EmbeddingHealth {
+                    configured: false,
+                    available: false,
+                    status: status.to_owned(),
+                    provider: None,
+                    model: "BAAI/bge-m3".to_owned(),
+                    device: "unknown".to_owned(),
+                    dimension: 1024,
+                    model_path: None,
+                    detail: "AI worker unreachable; embedding status unverified".to_owned(),
+                }
+            }
+        }
     }
 }
 
@@ -426,7 +528,10 @@ mod tests {
         let closed_port = probe.local_addr().unwrap();
         drop(probe);
         let offline = build_client(format!("http://{closed_port}"), None);
-        assert_eq!(offline.health().await.status, "worker_unreachable");
+        assert_eq!(
+            ExtractionProvider::health(&offline).await.status,
+            "worker_unreachable"
+        );
 
         // 2. Worker reachable but not ready
         let not_ready_url = spawn_mock_worker(
@@ -438,7 +543,10 @@ mod tests {
         )
         .await;
         let not_ready = build_client(not_ready_url, None);
-        assert_eq!(not_ready.health().await.status, "worker_not_ready");
+        assert_eq!(
+            ExtractionProvider::health(&not_ready).await.status,
+            "worker_not_ready"
+        );
 
         // 3. Worker ready, extraction unconfigured
         let unconf_url = spawn_mock_worker(
@@ -450,7 +558,7 @@ mod tests {
         )
         .await;
         let unconf = build_client(unconf_url, Some("secret-token"));
-        let h_unconf = unconf.health().await;
+        let h_unconf = ExtractionProvider::health(&unconf).await;
         assert_eq!(h_unconf.status, "unconfigured");
         assert!(!h_unconf.configured);
         assert!(!h_unconf.available);
@@ -465,7 +573,10 @@ mod tests {
         )
         .await;
         let auth_fail = build_client(auth_fail_url, Some("wrong-token"));
-        assert_eq!(auth_fail.health().await.status, "worker_auth_failed");
+        assert_eq!(
+            ExtractionProvider::health(&auth_fail).await.status,
+            "worker_auth_failed"
+        );
 
         // 5. Configured + provider unreachable
         let prov_down_url = spawn_mock_worker(
@@ -477,7 +588,7 @@ mod tests {
         )
         .await;
         let prov_down = build_client(prov_down_url, Some("secret-token"));
-        let h_down = prov_down.health().await;
+        let h_down = ExtractionProvider::health(&prov_down).await;
         assert_eq!(h_down.status, "unreachable");
         assert!(h_down.configured);
         assert!(!h_down.available);

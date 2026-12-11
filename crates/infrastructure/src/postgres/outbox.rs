@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use pallavi_application::{ApplicationError, OutboxRecoveryReport, OutboxRepository};
+use pallavi_application::{ApplicationError, OutboxRecoveryReport, OutboxRepository, OutboxStats};
 use pallavi_domain::{
     DomainError, OutboxAggregateType, OutboxEvent, OutboxEventId, OutboxEventType, OutboxStatus,
 };
@@ -331,6 +331,76 @@ impl OutboxRepository for PgOutboxRepository {
             ApplicationError::Persistence(format!("invalid returned status: {err}"))
         })?;
         OutboxStatus::from_str(&status_raw).map_err(ApplicationError::from)
+    }
+
+    async fn stats(&self) -> Result<OutboxStats, ApplicationError> {
+        let rows = sqlx::query(
+            r"
+            SELECT status, COUNT(*) AS count
+            FROM outbox_events
+            GROUP BY status
+            ",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed reading outbox stats");
+            ApplicationError::Persistence("failed reading outbox queue stats".to_owned())
+        })?;
+
+        let mut stats = OutboxStats::default();
+        for row in rows {
+            let event_status: String = row.try_get("status").map_err(|err| {
+                ApplicationError::Persistence(format!("invalid outbox status: {err}"))
+            })?;
+            let count_i64: i64 = row.try_get("count").map_err(|err| {
+                ApplicationError::Persistence(format!("invalid outbox count: {err}"))
+            })?;
+            let count = u64::try_from(count_i64.max(0)).unwrap_or(0);
+            match event_status.as_str() {
+                "pending" => stats.pending = count,
+                "processing" => stats.processing = count,
+                "processed" => stats.processed = count,
+                "failed" => stats.failed = count,
+                "dead_letter" => stats.dead_letter = count,
+                _ => {}
+            }
+        }
+        Ok(stats)
+    }
+
+    async fn requeue_failed_and_dead_letter(&self, limit: u32) -> Result<u64, ApplicationError> {
+        let clamped_limit = i64::from(limit.clamp(1, 5_000));
+        let result = sqlx::query(
+            r"
+            WITH targets AS (
+                SELECT id
+                FROM outbox_events
+                WHERE status IN ('failed', 'dead_letter')
+                ORDER BY created_at ASC
+                LIMIT $1
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE outbox_events AS target
+            SET status = 'pending',
+                attempts = 0,
+                available_at = NOW(),
+                locked_by = NULL,
+                locked_until = NULL,
+                last_error = NULL
+            FROM targets
+            WHERE target.id = targets.id
+            ",
+        )
+        .bind(clamped_limit)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, "failed requeuing failed/dead-letter outbox events");
+            ApplicationError::Persistence("failed requeuing outbox events".to_owned())
+        })?;
+
+        Ok(result.rows_affected())
     }
 }
 

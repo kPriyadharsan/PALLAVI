@@ -12,6 +12,12 @@ use crate::routes::memories::{
     IngestMemoriesHttpRequest, IngestMemoriesHttpResponse, IngestionHealthHttpResponse, MemoryDto,
     MemoryListHttpResponse,
 };
+use crate::routes::semantic::{
+    __path_indexing_health, __path_reindex_memories, __path_search_memories, EmbeddingHealthDto,
+    IndexingHealthHttpResponse, OutboxStatsDto, ReindexMemoriesHttpRequest,
+    ReindexMemoriesHttpResponse, SearchHitHttpDto, SearchMemoriesHttpRequest,
+    SearchMemoriesHttpResponse, VectorIndexStatusDto,
+};
 
 /// `OpenAPI` 3.1 specification for the PALLAVI HTTP API.
 #[derive(OpenApi)]
@@ -19,23 +25,27 @@ use crate::routes::memories::{
     info(
         title = "PALLAVI Core API",
         version = "0.1.0",
-        description = "PALLAVI Personal AI Agent infrastructure API — Milestone 02 Memory Ingestion",
+        description = "PALLAVI Personal AI Agent infrastructure API — Milestones 01–03 Semantic Memory",
         license(name = "MIT OR Apache-2.0")
     ),
     tags(
         (name = "health", description = "Liveness and dependency readiness probes"),
         (name = "memories", description = "Authoritative memory creation, ingestion, retrieval, and deletion"),
-        (name = "ingestion", description = "AI extraction engine availability")
+        (name = "ingestion", description = "AI extraction engine availability"),
+        (name = "indexing", description = "Outbox indexing, reindexing, and embedding health")
     ),
     paths(
         health_live,
         health_ready,
         create_memory,
         ingest_memories,
+        search_memories,
+        reindex_memories,
         get_memory,
         list_memories,
         delete_memory,
         ingestion_health,
+        indexing_health,
     ),
     components(
         schemas(
@@ -48,6 +58,15 @@ use crate::routes::memories::{
             IngestDocumentHttpRequest,
             IngestMemoriesHttpRequest,
             IngestMemoriesHttpResponse,
+            SearchMemoriesHttpRequest,
+            SearchHitHttpDto,
+            SearchMemoriesHttpResponse,
+            ReindexMemoriesHttpRequest,
+            ReindexMemoriesHttpResponse,
+            EmbeddingHealthDto,
+            VectorIndexStatusDto,
+            OutboxStatsDto,
+            IndexingHealthHttpResponse,
             MemoryListHttpResponse,
             DeleteMemoryHttpResponse,
             IngestionHealthHttpResponse,

@@ -40,17 +40,14 @@ def create_app(
     settings: WorkerSettings | None = None,
     *,
     extraction_service: MemoryExtractionService | None = None,
+    embedding_service: BgeM3EmbeddingService | None = None,
 ) -> FastAPI:
     """Constructs the FastAPI AI worker application with lazy model services."""
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
 
     services = WorkerServices(
-        embeddings=BgeM3EmbeddingService(
-            model_name=resolved_settings.embedding_model,
-            dimension=resolved_settings.dense_embedding_dimension,
-            lazy_load=resolved_settings.lazy_load_models,
-        ),
+        embeddings=embedding_service or BgeM3EmbeddingService.from_settings(resolved_settings),
         reranker=BgeRerankerService(
             model_name=resolved_settings.reranker_model,
             lazy_load=resolved_settings.lazy_load_models,

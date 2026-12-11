@@ -1,4 +1,4 @@
-# PALLAVI System Architecture (Milestones 01–02.2)
+# PALLAVI System Architecture (Milestones 01–03)
 
 ## Vision & Principles
 
@@ -59,5 +59,49 @@ RUST API (POST /api/v1/memories/ingest)
 
 ## Dual-Store Memory Authority
 
-- **PostgreSQL** is the authoritative system of record for structured memory entries, sources, and outbox events.
-- **Qdrant** will index vectors from outbox events in Milestone 03+, always referencing authoritative Postgres UUIDs.
+- **PostgreSQL** is the authoritative system of record for structured memory entries, sources, idempotency records, and outbox events.
+- **Qdrant** is a derived search index populated asynchronously from PostgreSQL outbox events, always referencing authoritative Postgres UUIDs.
+
+---
+
+## Milestone 03: Semantic Memory & Hybrid Vector Retrieval
+
+### 1. Outbox-Driven Indexing & Reindexing
+
+```text
+POST /api/v1/memories (or /ingest)
+  │
+  ▼
+PostgreSQL TX: memory + outbox_events (memory.created)
+  │
+  ▼ (Background Tokio Worker: ProcessOutboxBatchUseCase)
+  ├── Claim via FOR UPDATE SKIP LOCKED (fenced lease + worker_id)
+  ├── Load canonical MemoryRecord from PostgreSQL (skip & ack if already deleted!)
+  ├── Request BGE-M3 dense (1024-d) + sparse vectors from Python (POST /api/v1/embeddings)
+  ├── Idempotent Upsert to Qdrant (point ID = memory_id UUID; metadata payload only)
+  └── Ack outbox event only while lease is still valid (retry w/ backoff or dead_letter on failure)
+```
+
+- **Deletion Consistency**: `DELETE /api/v1/memories/{id}` writes `memory.deleted` transactionally; the background worker deletes the Qdrant point by UUID before acknowledging the event. Delayed `memory.created` events re-check PostgreSQL first so deleted memories are never resurrected.
+- **Safe Resumable Reindexing**: `ReindexMemoriesUseCase` (`POST /api/v1/memories/reindex`) supports `missing_only` and `full` modes, optional `reprocess_failed_outbox`, and `ensure_collection` without wiping an active working collection.
+
+### 2. Qdrant Hybrid Collection Schema
+
+- Versioned default collection: `pallavi_memories_v1` (configurable via `QDRANT_COLLECTION_NAME`).
+- Named dense vector: `dense` (`1024` dimensions, `Cosine` distance).
+- Named sparse vector: `sparse` (lexical token IDs + weights from `BAAI/bge-m3`).
+- Payload fields (strictly derived from `MemoryRecord`, no raw `content` duplication): `memory_id`, `memory_type`, `source`, `source_id`, `tags`, `created_at`, `updated_at`, with Qdrant keyword payload indexes on `memory_type`, `source`, and `tags`.
+
+### 3. Hybrid Search & Reciprocal Rank Fusion (RRF)
+
+- `SearchMemoriesUseCase` (`POST /api/v1/memories/search`):
+  1. Validates query and optional filters (`memory_type`, `source`, `tags`).
+  2. Fetches query `dense` + `sparse` vectors from Python `POST /api/v1/embeddings`.
+  3. Queries Qdrant `dense` and `sparse` indexes separately with translated `VectorFilter`.
+  4. Combines ranks via **Reciprocal Rank Fusion** ($score = \sum \frac{1}{k + rank}$, default $k=60$) and deduplicates by `memory_id`.
+  5. Hydrates canonical `MemoryRecord` rows from PostgreSQL (`find_by_ids`), silently dropping any missing/deleted rows.
+
+### 4. Honest Embedding & Indexing Health States
+
+- Python `GET /api/v1/embeddings/health` reports: `unconfigured`, `not_installed`, `not_downloaded`, `loading`, `ready`, `lazy_unloaded`, or `error` (never auto-downloading weights or returning fake vectors).
+- Rust `GET /api/v1/indexing/health` combines Python worker reachability, embedding model state, Qdrant collection readiness, and PostgreSQL outbox queue/dead-letter counts (`degraded` vs `operational` vs `uninitialized` / `unavailable`).

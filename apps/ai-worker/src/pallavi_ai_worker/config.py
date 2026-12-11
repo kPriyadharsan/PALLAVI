@@ -46,7 +46,25 @@ class WorkerSettings(BaseSettings):
     )
     internal_token: SecretStr | None = Field(default=None, alias="AI_WORKER_INTERNAL_TOKEN")
 
-    embedding_model: str = Field(default="BAAI/bge-m3", alias="AI_EMBEDDING_MODEL")
+    # Milestone 03 Embedding Engine Configuration (BAAI/bge-m3)
+    embedding_provider: str | None = Field(
+        default=None, alias="PALLAVI_EMBEDDING_PROVIDER"
+    )
+    embedding_model: str = Field(
+        default="BAAI/bge-m3",
+        validation_alias=AliasChoices("PALLAVI_EMBEDDING_MODEL", "AI_EMBEDDING_MODEL"),
+    )
+    embedding_device: str = Field(default="cpu", alias="PALLAVI_EMBEDDING_DEVICE")
+    embedding_model_path: str | None = Field(default=None, alias="PALLAVI_EMBEDDING_MODEL_PATH")
+    embedding_batch_size: int = Field(
+        default=32, ge=1, le=256, alias="PALLAVI_EMBEDDING_BATCH_SIZE"
+    )
+    embedding_max_length: int = Field(
+        default=8192, ge=64, le=8192, alias="PALLAVI_EMBEDDING_MAX_LENGTH"
+    )
+    embedding_local_files_only: bool = Field(
+        default=False, alias="PALLAVI_EMBEDDING_LOCAL_FILES_ONLY"
+    )
     reranker_model: str = Field(default="BAAI/bge-reranker-v2-m3", alias="AI_RERANKER_MODEL")
     lazy_load_models: bool = Field(default=True, alias="AI_LAZY_LOAD_MODELS")
     dense_embedding_dimension: int = Field(default=1024, ge=1, alias="QDRANT_DENSE_VECTOR_SIZE")
@@ -108,6 +126,8 @@ class WorkerSettings(BaseSettings):
 
     @field_validator(
         "internal_token",
+        "embedding_provider",
+        "embedding_model_path",
         "extraction_provider",
         "extraction_base_url",
         "extraction_api_key",
