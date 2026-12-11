@@ -271,6 +271,7 @@ def test_production_requires_internal_token_and_rejects_invalid_tokens() -> None
 
 def test_extract_endpoint_requires_configured_provider() -> None:
     settings = WorkerSettings(
+        _env_file=None,
         AI_WORKER_CORS_ALLOWED_ORIGINS="http://127.0.0.1:8080",
         SALLAVI_EXTRACTION_PROVIDER=None,
     )
@@ -304,6 +305,7 @@ def test_extract_endpoint_respects_configured_content_size_boundary() -> None:
         document_extractor=DocumentTextExtractor(max_bytes=64),
     )
     settings = WorkerSettings(
+        _env_file=None,
         AI_WORKER_CORS_ALLOWED_ORIGINS="http://127.0.0.1:8080",
         INGESTION_MAX_DOCUMENT_BYTES=64,
     )
@@ -350,7 +352,10 @@ def test_extract_endpoint_with_mock_provider_and_pdf_document() -> None:
         prompt_loader=PromptLoader(REPO_PROMPTS_DIR),
         prompt_version="v2",
     )
-    settings = WorkerSettings(AI_WORKER_CORS_ALLOWED_ORIGINS="http://127.0.0.1:8080")
+    settings = WorkerSettings(
+        _env_file=None,
+        AI_WORKER_CORS_ALLOWED_ORIGINS="http://127.0.0.1:8080",
+    )
     app = create_app(settings, extraction_service=service)
     client = TestClient(app)
 

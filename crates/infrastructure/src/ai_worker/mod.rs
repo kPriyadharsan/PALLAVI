@@ -36,6 +36,11 @@ struct WorkerErrorDetail {
     message: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct WorkerReadinessPayload {
+    status: String,
+}
+
 impl HttpAiWorkerClient {
     pub fn from_config(config: &AiWorkerConfig) -> Result<Self, ApplicationError> {
         let http = Client::builder()
@@ -55,6 +60,79 @@ impl HttpAiWorkerClient {
                 .as_ref()
                 .map(|token| token.expose().to_owned()),
         })
+    }
+
+    async fn check_worker_readiness(&self) -> Option<ExtractionHealth> {
+        let ready_url = format!("{}/api/v1/health/ready", self.base_url);
+        let ready_resp = match self
+            .http
+            .get(&ready_url)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                let status = if err.is_timeout() && !err.is_connect() {
+                    "worker_timeout"
+                } else {
+                    "worker_unreachable"
+                };
+                return Some(ExtractionHealth {
+                    configured: false,
+                    available: false,
+                    status: status.to_owned(),
+                    provider: None,
+                    model: None,
+                    prompt_version: None,
+                    detail: "AI worker unreachable; extraction status unverified".to_owned(),
+                });
+            }
+        };
+
+        if !ready_resp.status().is_success() {
+            return Some(ExtractionHealth {
+                configured: false,
+                available: false,
+                status: "worker_not_ready".to_owned(),
+                provider: None,
+                model: None,
+                prompt_version: None,
+                detail: format!(
+                    "AI worker reachable but not ready (HTTP {})",
+                    ready_resp.status()
+                ),
+            });
+        }
+
+        let Ok(payload) = ready_resp.json::<WorkerReadinessPayload>().await else {
+            return Some(ExtractionHealth {
+                configured: false,
+                available: false,
+                status: "worker_not_ready".to_owned(),
+                provider: None,
+                model: None,
+                prompt_version: None,
+                detail: "AI worker returned invalid readiness payload".to_owned(),
+            });
+        };
+
+        if payload.status != "ready" {
+            return Some(ExtractionHealth {
+                configured: false,
+                available: false,
+                status: "worker_not_ready".to_owned(),
+                provider: None,
+                model: None,
+                prompt_version: None,
+                detail: format!(
+                    "AI worker reachable but readiness status is '{}'",
+                    payload.status
+                ),
+            });
+        }
+
+        None
     }
 
     /// Probes the Python AI worker `/api/v1/health/live` endpoint.
@@ -151,6 +229,10 @@ impl ExtractionProvider for HttpAiWorkerClient {
     }
 
     async fn health(&self) -> ExtractionHealth {
+        if let Some(health) = self.check_worker_readiness().await {
+            return health;
+        }
+
         let url = format!("{}/api/v1/extraction/health", self.base_url);
         let mut req = self.http.get(&url).timeout(Duration::from_secs(5));
         if let Some(token) = &self.internal_token {
@@ -163,25 +245,59 @@ impl ExtractionProvider for HttpAiWorkerClient {
                 Err(_) => ExtractionHealth {
                     configured: false,
                     available: false,
-                    status: "worker_unreachable".to_owned(),
+                    status: "worker_error".to_owned(),
                     provider: None,
                     model: None,
                     prompt_version: None,
-                    detail: "invalid health payload from extraction service".to_owned(),
+                    detail: "AI worker returned invalid extraction health payload".to_owned(),
                 },
+            },
+            Ok(resp)
+                if matches!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) =>
+            {
+                ExtractionHealth {
+                    configured: false,
+                    available: false,
+                    status: "worker_auth_failed".to_owned(),
+                    provider: None,
+                    model: None,
+                    prompt_version: None,
+                    detail: format!(
+                        "AI worker internal authentication failed (HTTP {})",
+                        resp.status()
+                    ),
+                }
+            }
+            Ok(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => ExtractionHealth {
+                configured: false,
+                available: false,
+                status: "worker_not_ready".to_owned(),
+                provider: None,
+                model: None,
+                prompt_version: None,
+                detail: format!(
+                    "AI worker reachable but not ready for extraction (HTTP {})",
+                    resp.status()
+                ),
             },
             Ok(resp) => ExtractionHealth {
                 configured: false,
                 available: false,
-                status: "worker_unreachable".to_owned(),
+                status: "worker_error".to_owned(),
                 provider: None,
                 model: None,
                 prompt_version: None,
-                detail: format!("extraction worker returned HTTP {}", resp.status()),
+                detail: format!(
+                    "AI worker extraction health returned HTTP {}",
+                    resp.status()
+                ),
             },
             Err(err) => {
-                let status = if err.is_timeout() {
-                    "timeout"
+                let status = if err.is_timeout() && !err.is_connect() {
+                    "worker_timeout"
                 } else {
                     "worker_unreachable"
                 };
@@ -230,5 +346,140 @@ impl EmbeddingProvider for HttpAiWorkerClient {
                 tracing::error!(error = %err, "failed parsing AI worker embedding response");
                 ApplicationError::ExternalService("invalid AI worker response payload".to_owned())
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::config::RedactedString;
+
+    async fn spawn_mock_worker(
+        ready_status: u16,
+        ready_body: String,
+        extract_status: u16,
+        extract_body: String,
+        expected_token: Option<&'static str>,
+    ) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let first_line = req_text.lines().next().unwrap_or("");
+
+                let (status_code, body) = if first_line.contains("/api/v1/health/ready") {
+                    (ready_status, ready_body.clone())
+                } else if first_line.contains("/api/v1/extraction/health") {
+                    let auth_ok = expected_token.is_none_or(|tok| {
+                        req_text.lines().any(|line| {
+                            line.to_ascii_lowercase()
+                                .starts_with(&format!("x-internal-service-token: {tok}"))
+                        })
+                    });
+                    if auth_ok {
+                        (extract_status, extract_body.clone())
+                    } else {
+                        (
+                            401,
+                            r#"{"detail":"invalid internal service credentials"}"#.to_owned(),
+                        )
+                    }
+                } else {
+                    (404, r#"{"detail":"not found"}"#.to_owned())
+                };
+
+                let reply = format!(
+                    "HTTP/1.1 {status_code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+
+        format!("http://{addr}")
+    }
+
+    fn build_client(url: String, token: Option<&str>) -> HttpAiWorkerClient {
+        HttpAiWorkerClient::from_config(&AiWorkerConfig {
+            url,
+            timeout: Duration::from_secs(5),
+            extraction_timeout: Duration::from_secs(5),
+            internal_token: token.map(RedactedString::new),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn health_distinguishes_unreachable_not_ready_auth_failed_and_unconfigured() {
+        // 1. Worker unavailable
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = probe.local_addr().unwrap();
+        drop(probe);
+        let offline = build_client(format!("http://{closed_port}"), None);
+        assert_eq!(offline.health().await.status, "worker_unreachable");
+
+        // 2. Worker reachable but not ready
+        let not_ready_url = spawn_mock_worker(
+            503,
+            r#"{"status":"starting"}"#.to_owned(),
+            200,
+            "{}".to_owned(),
+            None,
+        )
+        .await;
+        let not_ready = build_client(not_ready_url, None);
+        assert_eq!(not_ready.health().await.status, "worker_not_ready");
+
+        // 3. Worker ready, extraction unconfigured
+        let unconf_url = spawn_mock_worker(
+            200,
+            r#"{"status":"ready"}"#.to_owned(),
+            200,
+            r#"{"configured":false,"available":false,"status":"unconfigured","provider":null,"model":null,"prompt_version":"v2","detail":"extraction provider not configured"}"#.to_owned(),
+            Some("secret-token"),
+        )
+        .await;
+        let unconf = build_client(unconf_url, Some("secret-token"));
+        let h_unconf = unconf.health().await;
+        assert_eq!(h_unconf.status, "unconfigured");
+        assert!(!h_unconf.configured);
+        assert!(!h_unconf.available);
+
+        // 4. Authentication failure (reachable worker returns 401)
+        let auth_fail_url = spawn_mock_worker(
+            200,
+            r#"{"status":"ready"}"#.to_owned(),
+            200,
+            "{}".to_owned(),
+            Some("expected-token"),
+        )
+        .await;
+        let auth_fail = build_client(auth_fail_url, Some("wrong-token"));
+        assert_eq!(auth_fail.health().await.status, "worker_auth_failed");
+
+        // 5. Configured + provider unreachable
+        let prov_down_url = spawn_mock_worker(
+            200,
+            r#"{"status":"ready"}"#.to_owned(),
+            200,
+            r#"{"configured":true,"available":false,"status":"unreachable","provider":"openai_compatible","model":"gpt-4o-mini","prompt_version":"v2","detail":"upstream provider unreachable"}"#.to_owned(),
+            Some("secret-token"),
+        )
+        .await;
+        let prov_down = build_client(prov_down_url, Some("secret-token"));
+        let h_down = prov_down.health().await;
+        assert_eq!(h_down.status, "unreachable");
+        assert!(h_down.configured);
+        assert!(!h_down.available);
     }
 }

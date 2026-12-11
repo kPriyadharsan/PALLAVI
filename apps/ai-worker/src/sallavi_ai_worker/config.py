@@ -16,11 +16,17 @@ def _default_prompts_dir() -> str:
     return str(candidate)
 
 
+def _default_env_files() -> tuple[str, str]:
+    """Resolves `.env` from the repository root first, then current working directory."""
+    repo_env = Path(__file__).resolve().parents[4] / ".env"
+    return (str(repo_env), ".env")
+
+
 class WorkerSettings(BaseSettings):
     """Validated runtime settings loaded from environment variables."""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=_default_env_files(),
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,

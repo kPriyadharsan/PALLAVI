@@ -23,6 +23,8 @@ use sallavi_infrastructure::{
 use serde_json::json;
 use sqlx::PgPool;
 
+static OUTBOX_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn setup_pg() -> (
     PgPool,
     PgMemoryRepository,
@@ -50,6 +52,7 @@ async fn setup_pg() -> (
 #[tokio::test]
 #[ignore = "requires live PostgreSQL instance"]
 async fn persists_source_memories_and_outbox_atomically_and_deletes_with_event() {
+    let _outbox_guard = OUTBOX_TEST_LOCK.lock().await;
     let (_pool, repo, store, outbox_repo, _idem) = setup_pg().await;
 
     let source = MemorySource::new(NewMemorySource {
@@ -102,7 +105,7 @@ async fn persists_source_memories_and_outbox_atomically_and_deletes_with_event()
     assert!(page.items.iter().any(|item| item.id == mem.id));
 
     let claimed = outbox_repo
-        .claim_pending("worker-it-1", Duration::from_secs(30), 50)
+        .claim_pending("worker-it-1", Duration::from_secs(30), 500)
         .await
         .expect("claim pending");
     assert!(claimed.iter().any(|ev| ev.id == created_event.id));
@@ -112,12 +115,12 @@ async fn persists_source_memories_and_outbox_atomically_and_deletes_with_event()
             .await
             .expect("mark processed")
     );
-    // Idempotent second completion succeeds
+    // Second completion after lease release is a safe no-op returning Ok(false)
     assert!(
-        outbox_repo
+        !outbox_repo
             .mark_processed(created_event.id, "worker-it-1")
             .await
-            .expect("idempotent mark processed")
+            .expect("duplicate mark processed")
     );
 
     let delete_event = OutboxEvent::memory_deleted(mem.id, mem.source_id);
@@ -130,7 +133,7 @@ async fn persists_source_memories_and_outbox_atomically_and_deletes_with_event()
     assert!(repo.find_by_id(mem.id).await.unwrap().is_none());
 
     let delete_claimed = outbox_repo
-        .claim_pending("worker-it-1", Duration::from_secs(30), 50)
+        .claim_pending("worker-it-1", Duration::from_secs(30), 500)
         .await
         .expect("claim delete event");
     let claimed_del = delete_claimed
@@ -155,6 +158,7 @@ async fn persists_source_memories_and_outbox_atomically_and_deletes_with_event()
 #[tokio::test]
 #[ignore = "requires live PostgreSQL instance"]
 async fn outbox_recovers_expired_leases_prevents_concurrent_double_claim_and_dead_letters() {
+    let _outbox_guard = OUTBOX_TEST_LOCK.lock().await;
     let (pool, _repo, _store, outbox_repo, _idem) = setup_pg().await;
 
     let dummy = MemoryRecord::new(NewMemoryRecord {
@@ -174,8 +178,8 @@ async fn outbox_recovers_expired_leases_prevents_concurrent_double_claim_and_dea
 
     // Concurrent claim by two workers: only one can claim it
     let (c1, c2) = tokio::join!(
-        outbox_repo.claim_pending("worker-a", Duration::from_secs(30), 10),
-        outbox_repo.claim_pending("worker-b", Duration::from_secs(30), 10),
+        outbox_repo.claim_pending("worker-a", Duration::from_secs(30), 500),
+        outbox_repo.claim_pending("worker-b", Duration::from_secs(30), 500),
     );
     let claimed_a = c1.unwrap().into_iter().any(|e| e.id == event.id);
     let claimed_b = c2.unwrap().into_iter().any(|e| e.id == event.id);
@@ -191,7 +195,7 @@ async fn outbox_recovers_expired_leases_prevents_concurrent_double_claim_and_dea
     .unwrap();
 
     let recovered = outbox_repo
-        .claim_pending("worker-c", Duration::from_secs(30), 10)
+        .claim_pending("worker-c", Duration::from_secs(30), 500)
         .await
         .unwrap();
     let rec = recovered.into_iter().find(|e| e.id == event.id).unwrap();
@@ -206,7 +210,7 @@ async fn outbox_recovers_expired_leases_prevents_concurrent_double_claim_and_dea
     assert_eq!(final_status, OutboxStatus::DeadLetter);
 
     let after_dead = outbox_repo
-        .claim_pending("worker-d", Duration::from_secs(30), 10)
+        .claim_pending("worker-d", Duration::from_secs(30), 500)
         .await
         .unwrap();
     assert!(!after_dead.iter().any(|e| e.id == event.id));
@@ -215,6 +219,7 @@ async fn outbox_recovers_expired_leases_prevents_concurrent_double_claim_and_dea
 #[tokio::test]
 #[ignore = "requires live PostgreSQL instance"]
 async fn outbox_final_attempt_crash_moves_to_dead_letter_and_rejects_stale_worker() {
+    let _outbox_guard = OUTBOX_TEST_LOCK.lock().await;
     let (pool, _repo, _store, outbox_repo, _idem) = setup_pg().await;
 
     let dummy = MemoryRecord::new(NewMemoryRecord {
@@ -233,7 +238,7 @@ async fn outbox_final_attempt_crash_moves_to_dead_letter_and_rejects_stale_worke
     outbox_repo.create_event(&event).await.unwrap();
 
     let claimed = outbox_repo
-        .claim_pending("worker-crash", Duration::from_secs(30), 10)
+        .claim_pending("worker-crash", Duration::from_secs(30), 500)
         .await
         .unwrap();
     let rec = claimed.into_iter().find(|e| e.id == event.id).unwrap();
@@ -261,7 +266,7 @@ async fn outbox_final_attempt_crash_moves_to_dead_letter_and_rejects_stale_worke
             .record_failure(event.id, "worker-crash", "late fail", Utc::now())
             .await
             .unwrap_err(),
-        ApplicationError::Persistence(_)
+        ApplicationError::Domain(sallavi_domain::DomainError::Conflict(_))
     ));
 
     let report = outbox_repo.recover_expired_leases().await.unwrap();

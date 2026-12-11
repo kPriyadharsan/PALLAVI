@@ -46,7 +46,22 @@ pub(crate) async fn insert_outbox_event_tx(
             processed_at,
             last_error
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        VALUES (
+            $1,
+            $2,
+            $3,
+            $4,
+            $5,
+            $6,
+            $7,
+            $8,
+            $9,
+            $10,
+            CASE WHEN $6 = 'pending' AND $7 = 0 THEN LEAST($11, NOW()) ELSE $11 END,
+            $12,
+            $13,
+            $14
+        )
         ",
     )
     .bind(event.id.as_uuid())

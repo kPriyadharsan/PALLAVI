@@ -21,41 +21,79 @@
 
 ---
 
-## Prerequisites (Windows)
+## Prerequisites (Windows 11)
 
+- **Docker Desktop for Windows** with the **WSL 2 backend** enabled
 - **Rust** stable toolchain (1.88+ / Edition 2024; pinned via [`rust-toolchain.toml`](rust-toolchain.toml))
 - **Visual Studio 2022 Build Tools** (MSVC linker for `x86_64-pc-windows-msvc`)
 - **Python 3.12+**
-- **Docker Desktop** *(required to run local PostgreSQL and Qdrant containers)*
 - **Optional OpenAI-Compatible LLM Endpoint** *(required only for `POST /api/v1/memories/ingest`; manual `POST /api/v1/memories` works without any AI provider)*
 
 ---
 
-## Quick Start (Windows PowerShell)
+## Quick Start (Windows 11 PowerShell + Docker Desktop WSL 2)
 
-### 1. Clone & Configure Environment
+### 1. Install Docker Desktop & Configure WSL 2
+
+1. Install **Docker Desktop for Windows** (or run `winget install Docker.DockerDesktop`) and reboot if prompted.
+2. Ensure WSL 2 is installed (`wsl --install` or `wsl --update` in an elevated PowerShell).
+3. Open **Docker Desktop -> Settings -> General** and enable **Use the WSL 2 based engine**.
+4. Wait until Docker Desktop reports **Engine running**.
+
+### 2. Clone & Create `.env`
 
 ```powershell
 git clone https://github.com/kPriyadharsan/SALLAVI.git
 cd SALLAVI
+```
+
+Run the Windows bootstrap script (recommended — creates `.env` from `.env.example` only if missing, generates strong local random secrets without printing them, validates Compose, starts PostgreSQL and Qdrant, and sets up `.venv`):
+
+```powershell
+.\scripts\setup-dev.ps1
+```
+
+Or copy manually without running the script:
+
+```powershell
 Copy-Item .env.example .env
 ```
 
-- Edit `.env`:
-  - Replace `POSTGRES_PASSWORD` (and the matching password inside `DATABASE_URL`).
-  - **Internal vs. Public Security**:
-    - `AI_WORKER_INTERNAL_TOKEN` protects **internal Rust-to-Python (`sallavi-api` -> `apps/ai-worker`)** calls and is verified using constant-time comparison. Outside local development (`SALLAVI_ENV=production` or `staging`), startup fails closed if it is unset.
-    - Keep `API_HOST=127.0.0.1` and `AI_WORKER_HOST=127.0.0.1` for easy local development on loopback.
-    - **Public Exposure Warning**: The Rust API does **not** yet implement client authentication or authorization. Never expose `sallavi-api` directly to public or untrusted networks without placing an authenticated gateway or auth layer in front of it.
-  - For crash-safe request idempotency, clients may pass an `Idempotency-Key` header on `POST /api/v1/memories` and `POST /api/v1/memories/ingest`.
-  - To enable AI extraction (`POST /api/v1/memories/ingest`), configure:
+If you copied manually, **you must set `POSTGRES_PASSWORD`** in `.env` before starting Docker Compose.
+
+### 3. Configure Environment Variables
+
+- **Required** (already populated by `.\scripts\setup-dev.ps1`):
+  - `POSTGRES_USER` (default `sallavi`), `POSTGRES_DB` (default `sallavi_memory`), `POSTGRES_PASSWORD` (must be non-empty).
+  - Leave `DATABASE_URL` commented out in local dev so Rust automatically derives it from `POSTGRES_*` without credential drift.
+- **Internal vs. Public Security**:
+  - `AI_WORKER_INTERNAL_TOKEN` protects **internal Rust-to-Python (`sallavi-api` -> `apps/ai-worker`)** calls and is verified using constant-time comparison. Outside local development (`SALLAVI_ENV=production` or `staging`), startup fails closed if it is unset.
+  - Keep `API_HOST=127.0.0.1` and `AI_WORKER_HOST=127.0.0.1` for local development on loopback.
+  - **Public Exposure Warning**: The Rust API does **not** yet implement client authentication or authorization. Never expose `sallavi-api` directly to public or untrusted networks without placing an authenticated gateway or auth layer in front of it.
+- **Optional AI Extraction (`POST /api/v1/memories/ingest`)**:
   - `SALLAVI_EXTRACTION_PROVIDER=openai_compatible`
   - `SALLAVI_EXTRACTION_BASE_URL` (e.g., `http://127.0.0.1:11434/v1` for local Ollama or `https://api.openai.com/v1`)
   - `SALLAVI_EXTRACTION_API_KEY` (leave blank for local unauthenticated servers)
   - `SALLAVI_EXTRACTION_MODEL` (e.g., `qwen2.5:14b` or `gpt-4o-mini`)
   - `SALLAVI_EXTRACTION_TIMEOUT_SECS=30`
 
-### 2. Set Up Python Virtual Environment
+### 4. Start Docker Services & Verify PostgreSQL and Qdrant Health
+
+*(Already run automatically if you used `.\scripts\setup-dev.ps1`.)*
+
+```powershell
+docker compose config --quiet
+docker compose up -d --wait
+docker compose ps
+```
+
+Verify both `sallavi-postgres` and `sallavi-qdrant` show status `Up (healthy)` in `docker compose ps`, and confirm Qdrant HTTP readiness:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:6333/readyz
+```
+
+### 5. Set Up Python Virtual Environment (If Skipped)
 
 ```powershell
 python -m venv .venv
@@ -63,16 +101,17 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".\apps\ai-worker[dev]"
 ```
 
-### 3. Start PostgreSQL and Qdrant (Docker Compose)
+### 6. Run Database Migrations & Start Services
+
+`sallavi-api` automatically applies SQLx migrations (`infrastructure/postgres/migrations/`) on startup when `RUN_MIGRATIONS_ON_STARTUP=true` (the default).
+
+Option A — Start all services (Docker infra, Python AI Worker, and Rust Core API) without duplicates using the PowerShell launcher:
 
 ```powershell
-docker compose up -d
-docker compose ps
+.\scripts\start-dev.ps1
 ```
 
-### 4. Start the Rust Core API & Python AI Worker
-
-Open two PowerShell terminals at the repository root:
+Option B — Open two PowerShell terminals at the repository root and run each service directly:
 
 ```powershell
 # Terminal 1 — Rust Core API (applies SQLx migrations on startup)
@@ -209,8 +248,27 @@ cargo test -p sallavi-infrastructure --test postgres_ingestion -- --ignored
 
 ---
 
-## Stopping Infrastructure
+## Stopping Services Safely (Preserving Data)
+
+Stop containers without removing persistent named volumes (`sallavi_postgres_data` and `sallavi_qdrant_data`):
 
 ```powershell
+# Pause/stop containers without removing them
+docker compose stop
+
+# Or stop and remove containers/networks while KEEPING persistent database volumes
 docker compose down
 ```
+
+*(Never pass `-v` / `--volumes` to `docker compose down` unless you intentionally want to wipe all local PostgreSQL and Qdrant data.)*
+
+---
+
+## Troubleshooting (Windows 11 & Docker Desktop)
+
+- **`docker` command not recognized**: Install Docker Desktop, reopen PowerShell so `PATH` refreshes, or verify `C:\Program Files\Docker\Docker\resources\bin` / `%LOCALAPPDATA%\Programs\DockerDesktop\resources\bin` is in `PATH`.
+- **Docker Desktop not running**: Open **Docker Desktop** from the Start menu, confirm **Use the WSL 2 based engine** is enabled in Settings, and wait until the bottom status bar shows **Engine running**.
+- **`required variable POSTGRES_PASSWORD is missing a value`**: `.env` is missing or `POSTGRES_PASSWORD=` is blank. Run `.\scripts\setup-dev.ps1` or set `POSTGRES_PASSWORD` in `.env`.
+- **PostgreSQL health-check failure**: Inspect logs with `docker compose logs postgres`. If you changed `POSTGRES_USER`, `POSTGRES_DB`, or `POSTGRES_PASSWORD` after first initialization, PostgreSQL keeps the original volume credentials — revert `.env` to match or intentionally reset the local volume.
+- **Port conflicts (`5432`, `6333`, `6334`, `8080`, `8090`)**: Check what is listening with `Get-NetTCPConnection -LocalPort 5432,6333,6334,8080,8090 -ErrorAction SilentlyContinue` and stop the conflicting service or adjust the port in `.env`.
+- **Database connection failures**: Verify `docker compose ps` shows `healthy`, confirm `POSTGRES_HOST=127.0.0.1` and `POSTGRES_PORT=5432` in `.env`, and ensure `DATABASE_URL` is either commented out or matches `POSTGRES_PASSWORD`.

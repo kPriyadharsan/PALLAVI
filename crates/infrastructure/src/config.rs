@@ -30,7 +30,9 @@ impl fmt::Debug for RedactedString {
 /// Errors raised while parsing or validating runtime configuration.
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("missing required environment variable: {0}")]
+    #[error(
+        "missing required environment variable: {0} (set it in .env or run .\\scripts\\setup-dev.ps1)"
+    )]
     MissingEnv(&'static str),
 
     #[error("invalid environment variable `{key}`: {reason}")]
