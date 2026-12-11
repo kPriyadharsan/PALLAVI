@@ -131,7 +131,7 @@ pub fn deduplicate_candidates(candidates: Vec<MemoryCandidate>) -> DeduplicatedB
     }
 }
 
-fn normalize_dedup_key(content: &str) -> String {
+pub(crate) fn normalize_dedup_key(content: &str) -> String {
     content
         .split_whitespace()
         .collect::<Vec<_>>()

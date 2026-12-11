@@ -5,11 +5,12 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use pallavi_application::{
-    AssembleContextInput, ReindexMode, SearchMemoriesInput, TokenCountMethod,
+    AnalyzeMemoryInput, AssembleContextInput, ReindexMode, SearchMemoriesInput, TokenCountMethod,
 };
 use pallavi_domain::MemoryType;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use uuid::Uuid;
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::routes::memories::MemoryDto;
@@ -142,6 +143,99 @@ pub struct AssembleContextHttpResponse {
     pub rerank_model_revision: Option<String>,
     pub scoring_formula: String,
     pub latency_ms: u64,
+}
+
+/// Request payload for `POST /api/v1/memories/analyze`.
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct AnalyzeMemoryHttpRequest {
+    #[schema(example = "00000000-0000-0000-0000-000000000001")]
+    pub memory_id: Uuid,
+    #[schema(example = 10)]
+    pub candidate_limit: Option<u32>,
+    #[schema(example = true)]
+    pub include_historical: Option<bool>,
+    #[schema(example = false)]
+    pub enable_reranking: Option<bool>,
+}
+
+/// Retrieval scores associated with an analyzed candidate memory.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PairRetrievalSignalsHttpDto {
+    pub rrf_score: Option<f64>,
+    pub dense_score: Option<f32>,
+    pub sparse_score: Option<f32>,
+    pub rerank_score: Option<f32>,
+    pub retrieved_via_historical_store: bool,
+}
+
+/// Auditable evidence entry supporting a duplicate or potential-conflict classification.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AnalysisEvidenceHttpDto {
+    pub kind: String,
+    pub summary: String,
+    pub score: Option<f64>,
+    pub details: serde_json::Value,
+}
+
+/// Comparison result between the target memory and a single retrieved candidate.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MemoryPairAnalysisHttpDto {
+    pub candidate_memory_id: Uuid,
+    pub candidate_lifecycle_status: String,
+    pub candidate_lineage_id: Uuid,
+    pub candidate_version: i32,
+    pub candidate_memory_type: String,
+    pub candidate_source: String,
+    pub candidate_recorded_at: DateTime<Utc>,
+    pub candidate_valid_from: Option<DateTime<Utc>>,
+    pub candidate_valid_until: Option<DateTime<Utc>>,
+    pub candidate_content_preview: String,
+    pub classification: String,
+    pub confidence: String,
+    pub reason: String,
+    pub temporal_relationship: String,
+    pub recommended_action: String,
+    pub retrieval_signals: PairRetrievalSignalsHttpDto,
+    pub lexical_similarity: f64,
+    pub shared_entities: Vec<String>,
+    pub shared_tags: Vec<String>,
+    pub evidence: Vec<AnalysisEvidenceHttpDto>,
+}
+
+/// Aggregated classification counts returned by `POST /api/v1/memories/analyze`.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AnalysisClassificationSummaryHttpDto {
+    pub exact_duplicates: usize,
+    pub semantic_duplicates: usize,
+    pub potential_duplicates: usize,
+    pub potential_conflicts: usize,
+    pub historical_changes: usize,
+    pub related_information: usize,
+    pub insufficient_evidence: usize,
+    pub unrelated: usize,
+}
+
+/// Read-only duplicate, conflict, and temporal comparison response.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AnalyzeMemoryHttpResponse {
+    pub memory_id: Uuid,
+    pub target_lifecycle_status: String,
+    pub target_lineage_id: Uuid,
+    pub target_version: i32,
+    pub target_memory_type: String,
+    pub include_historical: bool,
+    pub candidate_limit: u32,
+    pub retrieval_method: String,
+    pub ranking_source: String,
+    pub fallback_reason: Option<String>,
+    pub rerank_model: Option<String>,
+    pub rerank_model_revision: Option<String>,
+    pub collection: String,
+    pub latency_ms: u64,
+    pub total_candidates_evaluated: usize,
+    pub review_only: bool,
+    pub summary: AnalysisClassificationSummaryHttpDto,
+    pub analysis: Vec<MemoryPairAnalysisHttpDto>,
 }
 
 /// Request payload for `POST /api/v1/memories/reindex`.
@@ -426,6 +520,113 @@ pub async fn assemble_context(
             rerank_model_revision: result.rerank_model_revision,
             scoring_formula: result.scoring_formula,
             latency_ms: result.latency_ms,
+        }),
+    ))
+}
+
+/// Non-destructive duplicate, overlap, and potential-conflict analysis for a stored memory.
+#[utoipa::path(
+    post,
+    path = "/api/v1/memories/analyze",
+    tag = "memories",
+    request_body = AnalyzeMemoryHttpRequest,
+    responses(
+        (status = 200, description = "Read-only duplicate and conflict analysis completed", body = AnalyzeMemoryHttpResponse),
+        (status = 400, description = "Invalid analysis request", body = ErrorResponse),
+        (status = 404, description = "Target memory not found", body = ErrorResponse),
+        (status = 502, description = "Embedding worker unavailable or failed", body = ErrorResponse),
+        (status = 503, description = "Semantic retrieval dependencies unavailable", body = ErrorResponse)
+    )
+)]
+pub async fn analyze_memory(
+    State(state): State<AppState>,
+    Json(body): Json<AnalyzeMemoryHttpRequest>,
+) -> Result<(StatusCode, Json<AnalyzeMemoryHttpResponse>), ApiError> {
+    let services = require_semantic_services(&state)?;
+    let result = services
+        .analyze
+        .execute(AnalyzeMemoryInput {
+            memory_id: pallavi_domain::MemoryId::from_uuid(body.memory_id),
+            candidate_limit: body.candidate_limit.unwrap_or(10),
+            include_historical: body.include_historical.unwrap_or(false),
+            enable_reranking: body.enable_reranking.unwrap_or(false),
+        })
+        .await?;
+
+    let analysis = result
+        .analysis
+        .into_iter()
+        .map(|item| MemoryPairAnalysisHttpDto {
+            candidate_memory_id: item.candidate_memory_id.as_uuid(),
+            candidate_lifecycle_status: item.candidate_lifecycle_status.as_str().to_owned(),
+            candidate_lineage_id: item.candidate_lineage_id.as_uuid(),
+            candidate_version: item.candidate_version,
+            candidate_memory_type: item.candidate_memory_type.as_str().to_owned(),
+            candidate_source: item.candidate_source,
+            candidate_recorded_at: item.candidate_recorded_at,
+            candidate_valid_from: item.candidate_valid_from,
+            candidate_valid_until: item.candidate_valid_until,
+            candidate_content_preview: item.candidate_content_preview,
+            classification: item.classification.as_str().to_owned(),
+            confidence: item.confidence.as_str().to_owned(),
+            reason: item.reason,
+            temporal_relationship: item.temporal_relationship.as_str().to_owned(),
+            recommended_action: item.recommended_action.as_str().to_owned(),
+            retrieval_signals: PairRetrievalSignalsHttpDto {
+                rrf_score: item.retrieval_signals.rrf_score,
+                dense_score: item.retrieval_signals.dense_score,
+                sparse_score: item.retrieval_signals.sparse_score,
+                rerank_score: item.retrieval_signals.rerank_score,
+                retrieved_via_historical_store: item
+                    .retrieval_signals
+                    .retrieved_via_historical_store,
+            },
+            lexical_similarity: item.lexical_similarity,
+            shared_entities: item.shared_entities,
+            shared_tags: item.shared_tags,
+            evidence: item
+                .evidence
+                .into_iter()
+                .map(|ev| AnalysisEvidenceHttpDto {
+                    kind: ev.kind.as_str().to_owned(),
+                    summary: ev.summary,
+                    score: ev.score,
+                    details: ev.details,
+                })
+                .collect(),
+        })
+        .collect();
+
+    Ok((
+        StatusCode::OK,
+        Json(AnalyzeMemoryHttpResponse {
+            memory_id: result.memory_id.as_uuid(),
+            target_lifecycle_status: result.target_lifecycle_status.as_str().to_owned(),
+            target_lineage_id: result.target_lineage_id.as_uuid(),
+            target_version: result.target_version,
+            target_memory_type: result.target_memory_type.as_str().to_owned(),
+            include_historical: result.include_historical,
+            candidate_limit: result.candidate_limit,
+            retrieval_method: result.retrieval_method,
+            ranking_source: result.ranking_source,
+            fallback_reason: result.fallback_reason,
+            rerank_model: result.rerank_model,
+            rerank_model_revision: result.rerank_model_revision,
+            collection: result.collection,
+            latency_ms: result.latency_ms,
+            total_candidates_evaluated: result.total_candidates_evaluated,
+            review_only: true,
+            summary: AnalysisClassificationSummaryHttpDto {
+                exact_duplicates: result.summary.exact_duplicates,
+                semantic_duplicates: result.summary.semantic_duplicates,
+                potential_duplicates: result.summary.potential_duplicates,
+                potential_conflicts: result.summary.potential_conflicts,
+                historical_changes: result.summary.historical_changes,
+                related_information: result.summary.related_information,
+                insufficient_evidence: result.summary.insufficient_evidence,
+                unrelated: result.summary.unrelated,
+            },
+            analysis,
         }),
     ))
 }

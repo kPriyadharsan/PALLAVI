@@ -183,10 +183,14 @@ fn build_app_state(
     let semantic_services = SemanticServices {
         search: search_use_case.clone(),
         context: Arc::new(AssembleContextUseCase::new(
-            search_use_case,
+            search_use_case.clone(),
             token_counter,
             context_policy,
             config.indexing.rrf_k,
+        )),
+        analyze: Arc::new(pallavi_application::AnalyzeMemoryUseCase::new(
+            memory_repo.clone(),
+            search_use_case,
         )),
         reindex: Arc::new(
             ReindexMemoriesUseCase::new(

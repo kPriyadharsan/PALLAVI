@@ -127,3 +127,11 @@ PostgreSQL TX: memory + outbox_events (memory.created)
 - **Atomic Supersession & Race Prevention**: `POST /api/v1/memories/{id}/versions` acquires `FOR UPDATE` row lock in PostgreSQL, marks old active version `superseded`, inserts the new active version (`version + 1`), and commits `memory.superseded` + `memory.created` + optional `Idempotency-Key` completion atomically, backed by unique partial indexes `idx_memories_unique_supersedes` and `idx_memories_lineage_version`.
 - **Qdrant Active Isolation**: Outbox events `memory.superseded` and `memory.archived` delete non-active vectors from Qdrant while `memory.created` verifies `memory.is_active()` before upserting so delayed events never resurrect old versions. Default semantic search and context assembly filter strictly to `Active` records unless `include_historical: true` (or `as_of`) is requested.
 - **Explicit Forgetting vs. Archiving**: `POST /api/v1/memories/{id}/archive` retains PostgreSQL history cleanly; `DELETE /api/v1/memories/{id}` removes user-deleted content from PostgreSQL and Qdrant with `ON DELETE SET NULL` preserving version-chain integrity. See [`docs/lifecycle_versioning.md`](lifecycle_versioning.md).
+
+---
+
+## Milestone 05.2: Intelligent Duplicate & Conflict Detection
+
+- **Read-Only Evidence-Backed Analysis**: `AnalyzeMemoryUseCase` (`POST /api/v1/memories/analyze`) generates bounded candidate sets through M03 hybrid retrieval (and optional lineage/historical lookups when `include_historical: true`, plus opt-in single-residency `enable_reranking`) without full-table PostgreSQL scans or mutating stored memories.
+- **Conservative Classification (`crates/domain/src/analysis.rs`)**: Explicitly separates `exact_duplicate`, `semantic_duplicate`, `potential_duplicate`, `potential_conflict`, `historical_change`, `related_information`, `insufficient_evidence`, and `unrelated`.
+- **Honest Model & Temporal Boundaries**: Recognizes that `BAAI/bge-m3` and `BAAI/bge-reranker-v2-m3` measure topical similarity/relevance rather than NLI contradiction, preserves `temporal_relationship: unknown` whenever valid-time dates are absent, and respects `PALLAVI_MODEL_RESIDENCY_POLICY=single`. See [`docs/memory_deduplication.md`](memory_deduplication.md) and [`docs/memory_conflict_detection.md`](memory_conflict_detection.md).

@@ -5,7 +5,7 @@
 > **Repository:** <https://github.com/kPriyadharsan/PALLAVI>  
 > **Current Phase:** Milestones 01–05.1 (Foundation, Ingestion, Crash Recovery, Semantic Retrieval, Reranking, Context Assembly & Temporal Lifecycle)  
 > **Architecture Reference:** [docs/architecture.md](docs/architecture.md)  
-> **Guides:** [Semantic Memory](docs/semantic_memory.md) | [Reranking](docs/reranking.md) | [Context Assembly](docs/context_assembly.md) | [Lifecycle & Versioning](docs/lifecycle_versioning.md)
+> **Guides:** [Semantic Memory](docs/semantic_memory.md) | [Reranking](docs/reranking.md) | [Context Assembly](docs/context_assembly.md) | [Lifecycle & Versioning](docs/lifecycle_versioning.md) | [Deduplication](docs/memory_deduplication.md) | [Conflict Detection](docs/memory_conflict_detection.md)
 
 ---
 
@@ -311,6 +311,28 @@ Invoke-RestMethod `
 
 ---
 
+## Duplicate & Conflict Analysis (Milestone 05.2)
+
+- **Read-Only Detection**: `POST /api/v1/memories/analyze` identifies `exact_duplicate`, `semantic_duplicate`, `potential_duplicate`, `potential_conflict`, `historical_change`, `related_information`, `insufficient_evidence`, and `unrelated` candidates with explicit `evidence` and `temporal_relationship` without mutating, merging, or superseding records. See [`docs/memory_deduplication.md`](docs/memory_deduplication.md) and [`docs/memory_conflict_detection.md`](docs/memory_conflict_detection.md).
+
+```powershell
+# Analyze one stored memory for duplicates, overlaps, temporal evolution, or conflicts
+$analyzeBody = @{
+    memory_id          = "<existing-memory-uuid>"
+    candidate_limit    = 10
+    include_historical = $true
+    enable_reranking   = $false
+} | ConvertTo-Json
+
+Invoke-RestMethod `
+    -Method Post `
+    -Uri "http://127.0.0.1:8080/api/v1/memories/analyze" `
+    -ContentType "application/json" `
+    -Body $analyzeBody | ConvertTo-Json -Depth 6
+```
+
+---
+
 ## Verification & Tests
 
 Run all formatting, Clippy, Rust unit/API tests, and Python tests:
@@ -352,6 +374,10 @@ cargo test -p pallavi-infrastructure --test context_reranking real_bge_reranker_
 
 # 7. Live M05.1 temporal versioning, concurrent update & lifecycle outbox integration test (isolated DB + ephemeral pallavi_it_m05_* collection)
 cargo test -p pallavi-infrastructure --test lifecycle_versioning -- --ignored
+
+# 8. Live M05.2 duplicate & conflict detection tests (isolated DB + ephemeral Qdrant; includes optional real BGE-M3 suite)
+cargo test -p pallavi-infrastructure --test duplicate_conflict_detection isolated_duplicate_and_conflict_detection_across_postgres_and_qdrant -- --ignored
+cargo test -p pallavi-infrastructure --test duplicate_conflict_detection real_bge_m3_duplicate_and_conflict_analysis_end_to_end -- --ignored --nocapture
 ```
 
 To run all unit + isolated integration checks together:

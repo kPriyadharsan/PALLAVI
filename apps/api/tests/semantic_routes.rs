@@ -8,12 +8,13 @@ use axum::http::{Method, Request, StatusCode};
 use pallavi_api::build_router;
 use pallavi_api::state::{AppState, MemoryServices, SemanticServices};
 use pallavi_application::{
-    ApplicationError, ArchiveMemoryUseCase, AssembleContextUseCase, CheckReadinessUseCase,
-    ConservativeEstimatedTokenCounter, ContextAssemblyPolicy, CreateManualMemoryUseCase,
-    CreateMemoryVersionUseCase, DeleteMemoryUseCase, DenseSparseEmbedding, DependencyCheckResult,
-    DependencyHealthState, DependencyProbe, EmbeddingBatchResult, EmbeddingHealth, EmbeddingInput,
-    EmbeddingProvider, ExtractionHealth, ExtractionProvider, ExtractionRequest, ExtractionResponse,
-    GetIndexingHealthUseCase, GetIngestionHealthUseCase, GetMemoryHistoryUseCase, GetMemoryUseCase,
+    AnalyzeMemoryUseCase, ApplicationError, ArchiveMemoryUseCase, AssembleContextUseCase,
+    CheckReadinessUseCase, ConservativeEstimatedTokenCounter, ContextAssemblyPolicy,
+    CreateManualMemoryUseCase, CreateMemoryVersionUseCase, DeleteMemoryUseCase,
+    DenseSparseEmbedding, DependencyCheckResult, DependencyHealthState, DependencyProbe,
+    EmbeddingBatchResult, EmbeddingHealth, EmbeddingInput, EmbeddingProvider, ExtractionHealth,
+    ExtractionProvider, ExtractionRequest, ExtractionResponse, GetIndexingHealthUseCase,
+    GetIngestionHealthUseCase, GetMemoryHistoryUseCase, GetMemoryUseCase, HistoricalSearchQuery,
     IdempotencyCompletion, IngestMemoryUseCase, ListMemoriesQuery, ListMemoriesUseCase, MemoryPage,
     MemoryRepository, OutboxRepository, OutboxStats, ReindexMemoriesUseCase, RerankCandidate,
     RerankHealth, RerankOutput, RerankProvider, RerankResult, SearchMemoriesUseCase,
@@ -130,6 +131,39 @@ impl MemoryRepository for InMemorySemanticStore {
             limit: query.limit,
             offset: query.offset,
         })
+    }
+
+    async fn find_history_by_memory_id(
+        &self,
+        id: MemoryId,
+    ) -> Result<Vec<MemoryRecord>, ApplicationError> {
+        let guard = self.memories.lock().unwrap();
+        let Some(target) = guard.get(&id) else {
+            return Ok(Vec::new());
+        };
+        let lineage = target.lineage_id;
+        let mut chain: Vec<MemoryRecord> = guard
+            .values()
+            .filter(|m| m.lineage_id == lineage)
+            .cloned()
+            .collect();
+        chain.sort_by_key(|m| m.version);
+        Ok(chain)
+    }
+
+    async fn search_historical(
+        &self,
+        query: &HistoricalSearchQuery,
+    ) -> Result<Vec<MemoryRecord>, ApplicationError> {
+        Ok(self
+            .memories
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|m| !m.is_active())
+            .take(query.limit as usize)
+            .cloned()
+            .collect())
     }
 
     async fn delete(&self, id: MemoryId) -> Result<bool, ApplicationError> {
@@ -439,8 +473,9 @@ fn build_semantic_app(embedding_available: bool) -> (axum::Router, Arc<InMemoryS
         60,
     ));
     let semantic_services = SemanticServices {
-        search: search_uc,
+        search: search_uc.clone(),
         context: context_uc,
+        analyze: Arc::new(AnalyzeMemoryUseCase::new(store.clone(), search_uc)),
         reindex: Arc::new(ReindexMemoriesUseCase::new(
             store.clone(),
             store.clone(),
@@ -797,4 +832,123 @@ async fn indexing_health_reports_unconfigured_embeddings_honestly() {
     assert_eq!(health_json["operational"], false);
     assert_eq!(health_json["status"], "unconfigured");
     assert_eq!(health_json["embeddings"]["status"], "unconfigured");
+}
+
+#[tokio::test]
+async fn analyze_memory_route_detects_duplicates_conflicts_and_preserves_records() {
+    let (app, store) = build_semantic_app(true);
+
+    let m_target = MemoryRecord::new(NewMemoryRecord {
+        memory_type: MemoryType::Fact,
+        content: "User currently lives in Berlin.".to_owned(),
+        source: "manual".to_owned(),
+        source_id: None,
+        importance: 0.9,
+        confidence: 1.0,
+        metadata: json!({"tags": ["location"]}),
+    })
+    .unwrap();
+    let m_dup = MemoryRecord::new(NewMemoryRecord {
+        memory_type: MemoryType::Fact,
+        content: "  user currently lives in berlin ".to_owned(),
+        source: "manual".to_owned(),
+        source_id: None,
+        importance: 0.7,
+        confidence: 0.9,
+        metadata: json!({}),
+    })
+    .unwrap();
+    let m_conflict = MemoryRecord::new(NewMemoryRecord {
+        memory_type: MemoryType::Fact,
+        content: "User lives in Tokyo.".to_owned(),
+        source: "manual".to_owned(),
+        source_id: None,
+        importance: 0.8,
+        confidence: 0.9,
+        metadata: json!({}),
+    })
+    .unwrap();
+    store.insert(&m_target).await.unwrap();
+    store.insert(&m_dup).await.unwrap();
+    store.insert(&m_conflict).await.unwrap();
+
+    // Index all 3 records into vector store
+    let reindex_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/memories/reindex")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"mode": "missing_only"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reindex_res.status(), StatusCode::OK);
+
+    let analyze_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/memories/analyze")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "memory_id": m_target.id.as_uuid(),
+                        "candidate_limit": 10,
+                        "include_historical": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(analyze_res.status(), StatusCode::OK);
+    let body = json_body(analyze_res).await;
+    assert_eq!(body["review_only"], true);
+    assert_eq!(body["summary"]["exact_duplicates"], 1);
+    assert_eq!(body["summary"]["potential_conflicts"], 1);
+    assert_eq!(body["total_candidates_evaluated"], 2);
+    // Target and candidate memories must remain untouched and active.
+    assert_eq!(store.memories.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn analyze_memory_route_handles_not_found_and_openapi() {
+    let (app, _) = build_semantic_app(true);
+
+    // Non-existent memory ID returns 404 cleanly.
+    let missing_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/memories/analyze")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "memory_id": uuid::Uuid::new_v4() }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+
+    // OpenAPI spec advertises the analyze endpoint.
+    let spec_res = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spec_res.status(), StatusCode::OK);
+    let spec_json = json_body(spec_res).await;
+    assert!(spec_json["paths"]["/api/v1/memories/analyze"]["post"].is_object());
 }

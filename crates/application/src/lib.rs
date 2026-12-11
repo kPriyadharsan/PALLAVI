@@ -3,12 +3,18 @@
 //! Defines repository traits, vector storage ports, embedding/extraction contracts,
 //! transactional outbox interfaces, and application-level use cases.
 
+pub mod analysis;
 pub mod context;
 pub mod error;
 pub mod indexing;
 pub mod ports;
 pub mod retrieval;
 pub mod use_cases;
+
+pub use analysis::{
+    AnalyzeMemoryInput, AnalyzeMemoryResult, AnalyzeMemoryUseCase,
+    DEFAULT_ANALYSIS_CANDIDATE_LIMIT, MAX_ANALYSIS_CANDIDATE_LIMIT,
+};
 
 pub use context::{
     AssembleContextInput, AssembleContextResult, AssembleContextUseCase,

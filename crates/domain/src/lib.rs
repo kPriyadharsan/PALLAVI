@@ -3,6 +3,7 @@
 //! Contains pure business entities, value objects, invariants, and domain errors.
 //! This crate intentionally has zero database, HTTP, or transport dependencies.
 
+pub mod analysis;
 pub mod candidate;
 pub mod document;
 pub mod error;
@@ -10,6 +11,14 @@ pub mod memory;
 pub mod outbox;
 pub mod source;
 pub mod validation;
+
+pub use analysis::{
+    AnalysisClassificationSummary, AnalysisConfidence, AnalysisEvidence, EvidenceKind,
+    MemoryComparisonClassification, MemoryPairAnalysis, PairRetrievalSignals,
+    RecommendedReviewAction, TemporalRelationship, analyze_memory_pair,
+    deduplicate_candidate_records, determine_temporal_relationship, normalize_for_comparison,
+    sort_pair_analyses,
+};
 
 pub use candidate::{
     DeduplicatedBatch, MemoryCandidate, NewMemoryCandidate, deduplicate_candidates,

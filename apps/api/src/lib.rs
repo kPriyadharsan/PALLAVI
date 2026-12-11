@@ -40,6 +40,7 @@ pub fn build_router(
         .route("/memories/ingest", post(memories::ingest_memories))
         .route("/memories/search", post(semantic::search_memories))
         .route("/memories/context", post(semantic::assemble_context))
+        .route("/memories/analyze", post(semantic::analyze_memory))
         .route("/memories/reindex", post(semantic::reindex_memories))
         .route(
             "/memories/{id}",

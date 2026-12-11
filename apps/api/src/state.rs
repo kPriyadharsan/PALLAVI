@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use pallavi_application::{
-    ArchiveMemoryUseCase, AssembleContextUseCase, CheckReadinessUseCase, CreateManualMemoryUseCase,
-    CreateMemoryVersionUseCase, DeleteMemoryUseCase, GetIndexingHealthUseCase,
-    GetIngestionHealthUseCase, GetMemoryHistoryUseCase, GetMemoryUseCase, IdempotencyStore,
-    IngestMemoryUseCase, ListMemoriesUseCase, ReindexMemoriesUseCase, SearchMemoriesUseCase,
+    AnalyzeMemoryUseCase, ArchiveMemoryUseCase, AssembleContextUseCase, CheckReadinessUseCase,
+    CreateManualMemoryUseCase, CreateMemoryVersionUseCase, DeleteMemoryUseCase,
+    GetIndexingHealthUseCase, GetIngestionHealthUseCase, GetMemoryHistoryUseCase, GetMemoryUseCase,
+    IdempotencyStore, IngestMemoryUseCase, ListMemoriesUseCase, ReindexMemoriesUseCase,
+    SearchMemoriesUseCase,
 };
 use pallavi_domain::DEFAULT_MAX_DOCUMENT_BYTES;
 
@@ -29,6 +30,7 @@ pub struct MemoryServices {
 pub struct SemanticServices {
     pub search: Arc<SearchMemoriesUseCase>,
     pub context: Arc<AssembleContextUseCase>,
+    pub analyze: Arc<AnalyzeMemoryUseCase>,
     pub reindex: Arc<ReindexMemoriesUseCase>,
     pub indexing_health: Arc<GetIndexingHealthUseCase>,
 }

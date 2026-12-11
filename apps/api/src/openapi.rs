@@ -15,12 +15,15 @@ use crate::routes::memories::{
     MemoryHistoryHttpResponse, MemoryListHttpResponse,
 };
 use crate::routes::semantic::{
-    __path_assemble_context, __path_indexing_health, __path_reindex_memories,
-    __path_search_memories, AssembleContextHttpRequest, AssembleContextHttpResponse,
-    DuplicateOverlapSuggestionHttpDto, EmbeddingHealthDto, ExcludedContextCandidateHttpDto,
-    IndexingHealthHttpResponse, OutboxStatsDto, ReindexMemoriesHttpRequest,
-    ReindexMemoriesHttpResponse, RerankHealthDto, SearchHitHttpDto, SearchMemoriesHttpRequest,
-    SearchMemoriesHttpResponse, SelectedContextMemoryHttpDto, VectorIndexStatusDto,
+    __path_analyze_memory, __path_assemble_context, __path_indexing_health,
+    __path_reindex_memories, __path_search_memories, AnalysisClassificationSummaryHttpDto,
+    AnalysisEvidenceHttpDto, AnalyzeMemoryHttpRequest, AnalyzeMemoryHttpResponse,
+    AssembleContextHttpRequest, AssembleContextHttpResponse, DuplicateOverlapSuggestionHttpDto,
+    EmbeddingHealthDto, ExcludedContextCandidateHttpDto, IndexingHealthHttpResponse,
+    MemoryPairAnalysisHttpDto, OutboxStatsDto, PairRetrievalSignalsHttpDto,
+    ReindexMemoriesHttpRequest, ReindexMemoriesHttpResponse, RerankHealthDto, SearchHitHttpDto,
+    SearchMemoriesHttpRequest, SearchMemoriesHttpResponse, SelectedContextMemoryHttpDto,
+    VectorIndexStatusDto,
 };
 
 /// `OpenAPI` 3.1 specification for the PALLAVI HTTP API.
@@ -29,7 +32,7 @@ use crate::routes::semantic::{
     info(
         title = "PALLAVI Core API",
         version = "0.1.0",
-        description = "PALLAVI Personal AI Agent infrastructure API — Milestones 01–05.1 Temporal Lifecycle, Semantic Memory & Context Assembly",
+        description = "PALLAVI Personal AI Agent infrastructure API — Milestones 01–05.2 Temporal Lifecycle, Duplicate/Conflict Analysis & Context Assembly",
         license(name = "MIT OR Apache-2.0")
     ),
     tags(
@@ -48,6 +51,7 @@ use crate::routes::semantic::{
         ingest_memories,
         search_memories,
         assemble_context,
+        analyze_memory,
         reindex_memories,
         get_memory,
         list_memories,
@@ -78,6 +82,12 @@ use crate::routes::semantic::{
             ExcludedContextCandidateHttpDto,
             DuplicateOverlapSuggestionHttpDto,
             AssembleContextHttpResponse,
+            AnalyzeMemoryHttpRequest,
+            AnalyzeMemoryHttpResponse,
+            MemoryPairAnalysisHttpDto,
+            AnalysisClassificationSummaryHttpDto,
+            PairRetrievalSignalsHttpDto,
+            AnalysisEvidenceHttpDto,
             ReindexMemoriesHttpRequest,
             ReindexMemoriesHttpResponse,
             EmbeddingHealthDto,
