@@ -15,8 +15,9 @@ use serde_json::{Map, Value, json};
 use crate::error::ApplicationError;
 use crate::ports::{
     DependencyCheckResult, DependencyHealthState, DependencyProbe, ExtractionDocumentPayload,
-    ExtractionHealth, ExtractionProvider, ExtractionRequest, ListMemoriesQuery, MemoryPage,
-    MemoryRepository, TransactionalMemoryStore, VectorCollectionSpec, VectorStore,
+    ExtractionHealth, ExtractionProvider, ExtractionRequest, IdempotencyCompletion,
+    IdempotencyLease, ListMemoriesQuery, MemoryPage, MemoryRepository, TransactionalMemoryStore,
+    VectorCollectionSpec, VectorStore,
 };
 
 const MAX_LIST_LIMIT: u32 = 100;
@@ -152,6 +153,20 @@ impl CreateManualMemoryUseCase {
         &self,
         input: CreateManualMemoryInput,
     ) -> Result<CreatedMemoryResult, ApplicationError> {
+        self.execute_with_idempotency(input, None, 201, |_| Ok(Value::Null))
+            .await
+    }
+
+    pub async fn execute_with_idempotency<F>(
+        &self,
+        input: CreateManualMemoryInput,
+        lease: Option<IdempotencyLease>,
+        status_code: u16,
+        format_cached_body: F,
+    ) -> Result<CreatedMemoryResult, ApplicationError>
+    where
+        F: FnOnce(&CreatedMemoryResult) -> Result<Value, ApplicationError>,
+    {
         let ingested_at = Utc::now();
         let trimmed_content = input.content.trim();
         let content_hash = sha256_hex(trimmed_content.as_bytes());
@@ -212,16 +227,31 @@ impl CreateManualMemoryUseCase {
 
         let event = OutboxEvent::memory_created(&memory);
         let outbox_event_id = event.id;
-
-        self.store
-            .save_manual_memory(Some(&source), &memory, &event)
-            .await?;
-
-        Ok(CreatedMemoryResult {
+        let result = CreatedMemoryResult {
             source,
             memory,
             outbox_event_id,
-        })
+        };
+
+        let idempotency = match lease {
+            Some(lease) => Some(IdempotencyCompletion {
+                lease,
+                status_code,
+                response_body: format_cached_body(&result)?,
+            }),
+            None => None,
+        };
+
+        self.store
+            .save_manual_memory(
+                Some(&result.source),
+                &result.memory,
+                &event,
+                idempotency.as_ref(),
+            )
+            .await?;
+
+        Ok(result)
     }
 }
 
@@ -281,6 +311,20 @@ impl IngestMemoryUseCase {
         &self,
         input: IngestMemoryInput,
     ) -> Result<IngestionResult, ApplicationError> {
+        self.execute_with_idempotency(input, None, 201, |_| Ok(Value::Null))
+            .await
+    }
+
+    pub async fn execute_with_idempotency<F>(
+        &self,
+        input: IngestMemoryInput,
+        lease: Option<IdempotencyLease>,
+        status_code: u16,
+        format_cached_body: F,
+    ) -> Result<IngestionResult, ApplicationError>
+    where
+        F: FnOnce(&IngestionResult) -> Result<Value, ApplicationError>,
+    {
         let ingested_at = Utc::now();
         let prepared = self.prepare_ingestion_source(input, ingested_at)?;
         let extraction = self.extractor.extract(prepared.extraction_request).await?;
@@ -310,13 +354,8 @@ impl IngestMemoryUseCase {
             ingested_at,
         )?;
 
-        self.store
-            .save_ingested_batch(&source, &memories, &events)
-            .await?;
-
-        let outbox_event_ids = events.into_iter().map(|e| e.id).collect();
-
-        Ok(IngestionResult {
+        let outbox_event_ids = events.iter().map(|e| e.id).collect();
+        let result = IngestionResult {
             source,
             memories,
             outbox_event_ids,
@@ -324,7 +363,27 @@ impl IngestMemoryUseCase {
             extraction_provider: extraction.provider,
             extraction_model: extraction.model,
             prompt_version: extraction.prompt_version,
-        })
+        };
+
+        let idempotency = match lease {
+            Some(lease) => Some(IdempotencyCompletion {
+                lease,
+                status_code,
+                response_body: format_cached_body(&result)?,
+            }),
+            None => None,
+        };
+
+        self.store
+            .save_ingested_batch(
+                &result.source,
+                &result.memories,
+                &events,
+                idempotency.as_ref(),
+            )
+            .await?;
+
+        Ok(result)
     }
 
     fn prepare_ingestion_source(
@@ -752,6 +811,7 @@ mod tests {
             source: Option<&MemorySource>,
             memory: &MemoryRecord,
             event: &OutboxEvent,
+            _idempotency: Option<&IdempotencyCompletion>,
         ) -> Result<(), ApplicationError> {
             if self.fail_transactions.load(Ordering::SeqCst) {
                 return Err(ApplicationError::Persistence(
@@ -780,6 +840,7 @@ mod tests {
             source: &MemorySource,
             memories: &[MemoryRecord],
             events: &[OutboxEvent],
+            _idempotency: Option<&IdempotencyCompletion>,
         ) -> Result<(), ApplicationError> {
             if self.fail_transactions.load(Ordering::SeqCst) {
                 return Err(ApplicationError::Persistence(

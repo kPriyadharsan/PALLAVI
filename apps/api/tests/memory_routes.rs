@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
@@ -13,13 +13,13 @@ use sallavi_application::{
     ApplicationError, CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase,
     DependencyCheckResult, DependencyHealthState, DependencyProbe, ExtractionCandidateDto,
     ExtractionHealth, ExtractionProvider, ExtractionRequest, ExtractionResponse,
-    GetIngestionHealthUseCase, GetMemoryUseCase, IdempotencyBeginOutcome, IdempotencyStore,
-    IngestMemoryUseCase, ListMemoriesQuery, ListMemoriesUseCase, MemoryPage, MemoryRepository,
-    TransactionalMemoryStore,
+    GetIngestionHealthUseCase, GetMemoryUseCase, IdempotencyBeginOutcome, IdempotencyCompletion,
+    IdempotencyLease, IdempotencyStore, IngestMemoryUseCase, ListMemoriesQuery,
+    ListMemoriesUseCase, MemoryPage, MemoryRepository, TransactionalMemoryStore,
 };
 use sallavi_domain::{
     DEFAULT_MAX_DOCUMENT_BYTES, MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType,
-    OutboxEvent, OutboxEventType,
+    NewMemoryRecord, OutboxEvent, OutboxEventType,
 };
 use sallavi_infrastructure::CorsConfig;
 use serde_json::{Value, json};
@@ -48,12 +48,16 @@ struct InMemoryMemoryStore {
     sources: Mutex<HashMap<MemorySourceId, MemorySource>>,
     records: Mutex<HashMap<MemoryId, MemoryRecord>>,
     outbox: Mutex<Vec<OutboxEvent>>,
+    idempotency: Option<Arc<InMemoryIdempotencyStore>>,
 }
 
 #[derive(Clone)]
 enum IdemEntry {
     InProgress {
         request_hash: String,
+        owner_id: String,
+        fencing_token: i64,
+        lease_expires_at: Instant,
     },
     Completed {
         request_hash: String,
@@ -62,12 +66,74 @@ enum IdemEntry {
     },
     Failed {
         request_hash: String,
+        fencing_token: i64,
     },
 }
 
 #[derive(Default)]
 struct InMemoryIdempotencyStore {
     entries: Mutex<HashMap<(String, String), IdemEntry>>,
+}
+
+impl InMemoryIdempotencyStore {
+    fn complete_in_tx(&self, completion: &IdempotencyCompletion) -> Result<(), ApplicationError> {
+        let mut guard = self.entries.lock().unwrap();
+        let map_key = (
+            completion.lease.endpoint.clone(),
+            completion.lease.key.clone(),
+        );
+        match guard.get(&map_key).cloned() {
+            Some(IdemEntry::InProgress {
+                request_hash,
+                owner_id,
+                fencing_token,
+                lease_expires_at,
+            }) if owner_id == completion.lease.owner_id
+                && fencing_token == completion.lease.fencing_token
+                && lease_expires_at > Instant::now() =>
+            {
+                guard.insert(
+                    map_key,
+                    IdemEntry::Completed {
+                        request_hash,
+                        status_code: completion.status_code,
+                        response_body: completion.response_body.clone(),
+                    },
+                );
+                Ok(())
+            }
+            _ => Err(ApplicationError::IdempotencyConflict(
+                "idempotency lease expired or superseded by another worker".to_owned(),
+            )),
+        }
+    }
+
+    fn insert_lease(
+        guard: &mut HashMap<(String, String), IdemEntry>,
+        endpoint: &str,
+        key: &str,
+        request_hash: &str,
+        owner_id: &str,
+        fencing_token: i64,
+        lease_expires_at: Instant,
+    ) -> IdempotencyBeginOutcome {
+        let lease = IdempotencyLease {
+            endpoint: endpoint.to_owned(),
+            key: key.to_owned(),
+            owner_id: owner_id.to_owned(),
+            fencing_token,
+        };
+        guard.insert(
+            (endpoint.to_owned(), key.to_owned()),
+            IdemEntry::InProgress {
+                request_hash: request_hash.to_owned(),
+                owner_id: owner_id.to_owned(),
+                fencing_token,
+                lease_expires_at,
+            },
+        );
+        IdempotencyBeginOutcome::Acquired(lease)
+    }
 }
 
 #[async_trait]
@@ -77,21 +143,28 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         endpoint: &str,
         key: &str,
         request_hash: &str,
+        owner_id: &str,
+        lease_duration: Duration,
     ) -> Result<IdempotencyBeginOutcome, ApplicationError> {
         let mut guard = self.entries.lock().unwrap();
         let map_key = (endpoint.to_owned(), key.to_owned());
+        let now = Instant::now();
+        let new_expires_at = now + lease_duration;
         match guard.get(&map_key).cloned() {
-            None => {
-                guard.insert(
-                    map_key,
-                    IdemEntry::InProgress {
-                        request_hash: request_hash.to_owned(),
-                    },
-                );
-                Ok(IdempotencyBeginOutcome::Acquired)
-            }
+            None => Ok(Self::insert_lease(
+                &mut guard,
+                endpoint,
+                key,
+                request_hash,
+                owner_id,
+                1,
+                new_expires_at,
+            )),
             Some(IdemEntry::InProgress {
                 request_hash: existing,
+                fencing_token,
+                lease_expires_at,
+                ..
             }) => {
                 if existing != request_hash {
                     return Err(ApplicationError::IdempotencyConflict(
@@ -99,8 +172,19 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                             .to_owned(),
                     ));
                 }
-                Err(ApplicationError::IdempotencyConflict(
-                    "request with this Idempotency-Key is currently in progress".to_owned(),
+                if lease_expires_at > now {
+                    return Err(ApplicationError::IdempotencyConflict(
+                        "request with this Idempotency-Key is currently in progress".to_owned(),
+                    ));
+                }
+                Ok(Self::insert_lease(
+                    &mut guard,
+                    endpoint,
+                    key,
+                    request_hash,
+                    owner_id,
+                    fencing_token + 1,
+                    new_expires_at,
                 ))
             }
             Some(IdemEntry::Completed {
@@ -121,6 +205,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             }
             Some(IdemEntry::Failed {
                 request_hash: existing,
+                fencing_token,
             }) => {
                 if existing != request_hash {
                     return Err(ApplicationError::IdempotencyConflict(
@@ -128,46 +213,38 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                             .to_owned(),
                     ));
                 }
-                guard.insert(
-                    map_key,
-                    IdemEntry::InProgress {
-                        request_hash: request_hash.to_owned(),
-                    },
-                );
-                Ok(IdempotencyBeginOutcome::Acquired)
+                Ok(Self::insert_lease(
+                    &mut guard,
+                    endpoint,
+                    key,
+                    request_hash,
+                    owner_id,
+                    fencing_token + 1,
+                    new_expires_at,
+                ))
             }
         }
     }
 
-    async fn complete_request(
-        &self,
-        endpoint: &str,
-        key: &str,
-        status_code: u16,
-        response_body: &Value,
-    ) -> Result<(), ApplicationError> {
+    async fn fail_request(&self, lease: &IdempotencyLease) -> Result<(), ApplicationError> {
         let mut guard = self.entries.lock().unwrap();
-        let map_key = (endpoint.to_owned(), key.to_owned());
-        let request_hash = match guard.get(&map_key) {
-            Some(IdemEntry::InProgress { request_hash }) => request_hash.clone(),
-            _ => String::new(),
-        };
-        guard.insert(
-            map_key,
-            IdemEntry::Completed {
-                request_hash,
-                status_code,
-                response_body: response_body.clone(),
-            },
-        );
-        Ok(())
-    }
-
-    async fn fail_request(&self, endpoint: &str, key: &str) -> Result<(), ApplicationError> {
-        let mut guard = self.entries.lock().unwrap();
-        let map_key = (endpoint.to_owned(), key.to_owned());
-        if let Some(IdemEntry::InProgress { request_hash }) = guard.get(&map_key).cloned() {
-            guard.insert(map_key, IdemEntry::Failed { request_hash });
+        let map_key = (lease.endpoint.clone(), lease.key.clone());
+        if let Some(IdemEntry::InProgress {
+            request_hash,
+            owner_id,
+            fencing_token,
+            ..
+        }) = guard.get(&map_key).cloned()
+            && owner_id == lease.owner_id
+            && fencing_token == lease.fencing_token
+        {
+            guard.insert(
+                map_key,
+                IdemEntry::Failed {
+                    request_hash,
+                    fencing_token,
+                },
+            );
         }
         Ok(())
     }
@@ -237,7 +314,11 @@ impl TransactionalMemoryStore for InMemoryMemoryStore {
         source: Option<&MemorySource>,
         memory: &MemoryRecord,
         event: &OutboxEvent,
+        idempotency: Option<&IdempotencyCompletion>,
     ) -> Result<(), ApplicationError> {
+        if let (Some(idem_store), Some(completion)) = (&self.idempotency, idempotency) {
+            idem_store.complete_in_tx(completion)?;
+        }
         if let Some(src) = source {
             self.sources.lock().unwrap().insert(src.id, src.clone());
         }
@@ -254,7 +335,11 @@ impl TransactionalMemoryStore for InMemoryMemoryStore {
         source: &MemorySource,
         memories: &[MemoryRecord],
         events: &[OutboxEvent],
+        idempotency: Option<&IdempotencyCompletion>,
     ) -> Result<(), ApplicationError> {
+        if let (Some(idem_store), Some(completion)) = (&self.idempotency, idempotency) {
+            idem_store.complete_in_tx(completion)?;
+        }
         self.sources
             .lock()
             .unwrap()
@@ -397,8 +482,11 @@ fn build_app_with_limit(
     behavior: ExtractorBehavior,
     max_document_bytes: usize,
 ) -> (axum::Router, Arc<InMemoryMemoryStore>) {
-    let store = Arc::new(InMemoryMemoryStore::default());
     let idem = Arc::new(InMemoryIdempotencyStore::default());
+    let store = Arc::new(InMemoryMemoryStore {
+        idempotency: Some(idem.clone()),
+        ..Default::default()
+    });
     let extractor: Arc<dyn ExtractionProvider> = Arc::new(MockExtractor(behavior));
 
     let readiness = Arc::new(CheckReadinessUseCase::new(vec![
@@ -858,4 +946,106 @@ async fn ingestion_health_and_openapi_include_milestone_02_routes() {
     assert!(spec["paths"]["/api/v1/memories/ingest"].is_object());
     assert!(spec["paths"]["/api/v1/memories/{id}"].is_object());
     assert!(spec["paths"]["/api/v1/ingestion/health"].is_object());
+}
+
+#[tokio::test]
+async fn idempotency_preserves_exact_json_numbers_and_rejects_stale_lease() {
+    let (app, _store) = build_app(ExtractorBehavior::Unconfigured);
+    let payload = json!({
+        "memory_type": "preference",
+        "content": "Prefer exact numeric serialization on replay.",
+        "importance": 0.9,
+        "confidence": 0.95
+    });
+
+    let res1 = app
+        .clone()
+        .oneshot(json_request_with_idempotency(
+            Method::POST,
+            "/api/v1/memories",
+            &payload,
+            "manual-precision-key",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res1.status(), StatusCode::CREATED);
+    let body1 = json_body(res1).await;
+    assert_eq!(body1["memory"]["importance"].to_string(), "0.9");
+    assert_eq!(body1["memory"]["confidence"].to_string(), "0.95");
+
+    let res2 = app
+        .oneshot(json_request_with_idempotency(
+            Method::POST,
+            "/api/v1/memories",
+            &payload,
+            "manual-precision-key",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), StatusCode::CREATED);
+    let body2 = json_body(res2).await;
+    assert_eq!(body2["memory"]["importance"].to_string(), "0.9");
+    assert_eq!(body2["memory"]["confidence"].to_string(), "0.95");
+    assert_eq!(body1, body2);
+
+    // Verify fenced/stale lease rejection rolls back without persisting memory or outbox event.
+    let idem = Arc::new(InMemoryIdempotencyStore::default());
+    let fenced_store = Arc::new(InMemoryMemoryStore {
+        idempotency: Some(idem.clone()),
+        ..Default::default()
+    });
+    let IdempotencyBeginOutcome::Acquired(stale_lease) = idem
+        .begin_request(
+            "POST:/api/v1/memories",
+            "fenced-key",
+            "hash-a",
+            "worker-1",
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected acquired lease");
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let IdempotencyBeginOutcome::Acquired(_fresh_lease) = idem
+        .begin_request(
+            "POST:/api/v1/memories",
+            "fenced-key",
+            "hash-a",
+            "worker-2",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected recovery lease");
+    };
+
+    let stale_mem = MemoryRecord::new(NewMemoryRecord {
+        memory_type: MemoryType::Fact,
+        content: "Should never persist with stale lease".to_owned(),
+        source: "manual".to_owned(),
+        source_id: None,
+        importance: 0.8,
+        confidence: 0.9,
+        metadata: json!({}),
+    })
+    .unwrap();
+    let err = fenced_store
+        .save_manual_memory(
+            None,
+            &stale_mem,
+            &OutboxEvent::memory_created(&stale_mem),
+            Some(&IdempotencyCompletion {
+                lease: stale_lease,
+                status_code: 201,
+                response_body: json!({"status": "stale"}),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApplicationError::IdempotencyConflict(_)));
+    assert!(fenced_store.records.lock().unwrap().is_empty());
+    assert!(fenced_store.outbox.lock().unwrap().is_empty());
 }

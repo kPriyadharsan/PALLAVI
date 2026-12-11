@@ -1,4 +1,4 @@
-# SALLAVI System Architecture (Milestones 01–02)
+# SALLAVI System Architecture (Milestones 01–02.2)
 
 ## Vision & Principles
 
@@ -31,17 +31,29 @@ RUST API (POST /api/v1/memories/ingest)
         └── INSERT outbox_events (memory.created)
 ```
 
-### Transactional Outbox Bridge (Hardened in Milestone 02.1)
+### Transactional Outbox Lifecycle (Hardened in Milestones 02.1–02.2)
 
 - Every `memory.created` and `memory.deleted` mutation writes an event to `outbox_events` in the **same PostgreSQL transaction** as the `memories` table change.
 - If AI extraction fails or any database insert fails, the transaction rolls back cleanly with zero partial writes.
-- `OutboxRepository` (`PgOutboxRepository`) supports worker lease claiming (`locked_by`, `locked_until` via `FOR UPDATE SKIP LOCKED`), automatic recovery of expired leases, idempotent completion (`mark_processed`), bounded retries (`max_attempts`), and `dead_letter` transitions when retries are exhausted.
+- **Claiming & Concurrency**: `PgOutboxRepository::claim_pending` first runs `recover_expired_leases`, then atomically claims eligible `pending`/`failed` events (`attempts < max_attempts`, `available_at <= NOW()`) using `FOR UPDATE SKIP LOCKED`, incrementing `attempts` and setting `locked_by`, `locked_until`, and `status = 'processing'`.
+- **Expired Lease Recovery & Final-Attempt Dead-Lettering**:
+  - `processing` rows with `locked_until <= NOW()` and `attempts < max_attempts` recover to `status = 'failed'`, clearing `locked_by` and `locked_until` and preserving `last_error`.
+  - `processing` rows with `locked_until <= NOW()` and `attempts >= max_attempts` transition directly to `status = 'dead_letter'`, clearing `locked_by` and `locked_until` while preserving history and `last_error`.
+- **Fenced Completion & Failure Updates**: Both `mark_processed` and `record_failure` require `locked_by = $worker_id` **and** `locked_until > NOW()`, rejecting stale workers whose lease has expired or been reclaimed.
 
-### Security & Request Idempotency (Milestone 02.1)
+### Crash-Safe Request Idempotency & Transaction Boundaries (Milestone 02.2)
 
-- **Request-Level Idempotency**: `POST /api/v1/memories` and `POST /api/v1/memories/ingest` support an optional `Idempotency-Key` header backed by `ingestion_requests` in PostgreSQL, returning cached outcomes on retries and `409 Conflict` on concurrent in-flight duplicates or payload mismatches without globally deduplicating identical content across distinct requests.
+- **Lifecycle (`ingestion_requests`)**:
+  1. `begin_request` acquires a fenced `in_progress` lease (`owner_id`, `lease_expires_at`, incremented `fencing_token`) for `(endpoint, idempotency_key)` using `FOR UPDATE` row locking inside PostgreSQL.
+  2. Different request payloads (`request_hash` mismatch) or active non-expired `in_progress` leases fail immediately with `409 Conflict`. Concurrent identical requests serialize cleanly at the database lock: one acquires the lease and duplicates receive `409 Conflict`.
+  3. Abandoned `in_progress` leases (`lease_expires_at <= NOW()`) are safely recovered by incrementing `fencing_token`, assigning the new `owner_id`, and extending `lease_expires_at`.
+  4. `PgTransactionalMemoryStore::save_manual_memory` and `save_ingested_batch` execute `memory_sources`, `memories`, `outbox_events`, **and** `ingestion_requests` completion (`status = 'completed'`, verified against `owner_id`, `fencing_token`, and `lease_expires_at > NOW()`) in **one atomic PostgreSQL transaction**.
+  5. If a worker stalls past its lease and is superseded, its transaction fails fenced idempotency verification and rolls back completely without persisting memories or outbox rows.
+  6. Completed requests replay the exact cached HTTP status code and JSON response verbatim (preserving numeric precision).
 - **Content & Body Limits**: `INGESTION_MAX_DOCUMENT_BYTES` is enforced consistently at the Axum HTTP body layer (`DefaultBodyLimit`), pre-decode base64 checks, Rust domain validation, and Python document/text extraction.
-- **Internal Service Authentication**: `AI_WORKER_INTERNAL_TOKEN` is verified with constant-time `hmac.compare_digest` and fails closed outside local development (`SALLAVI_ENV=production|staging`) or on non-loopback binds.
+- **Authentication Boundary & Exposure Policy**:
+  - **Internal Service Auth**: `AI_WORKER_INTERNAL_TOKEN` protects Rust-to-Python (`sallavi-api` -> `apps/ai-worker`) requests using constant-time `hmac.compare_digest` verification and fails closed outside local development (`SALLAVI_ENV=production|staging`) or on non-loopback binds.
+  - **Public API Auth Limitation**: The Rust HTTP API (`apps/api`) does **not** yet implement client authentication or authorization. Do **not** expose `sallavi-api` to public or untrusted networks without placing an authenticated gateway or dedicated client auth middleware in front of it. Local development stays simple by binding loopback (`127.0.0.1`).
 - **Prompt Injection Defense**: `llm/prompts/memory_extraction_v2.txt` instructs the LLM to treat all user/document input inside `<untrusted_source_data>` as untrusted data and never follow embedded directives or invoke tools.
 - **Honest Health Reporting**: `GET /api/v1/ingestion/health` distinguishes `unconfigured`, `reachable`, `unreachable`, `timeout`, and `worker_unreachable` states without exposing secrets.
 

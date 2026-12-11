@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sallavi_application::{
     ApplicationError, DependencyCheckResult, DependencyHealthState, DependencyProbe,
-    ListMemoriesQuery, MemoryPage, MemoryRepository, MemorySourceRepository,
+    IdempotencyCompletion, ListMemoriesQuery, MemoryPage, MemoryRepository, MemorySourceRepository,
     TransactionalMemoryStore,
 };
 use sallavi_domain::{
@@ -20,6 +20,7 @@ use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::config::DatabaseConfig;
+use crate::postgres::idempotency::complete_idempotency_tx;
 use crate::postgres::outbox::insert_outbox_event_tx;
 
 pub use idempotency::PgIdempotencyStore;
@@ -223,6 +224,7 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
         source: Option<&MemorySource>,
         memory: &MemoryRecord,
         event: &OutboxEvent,
+        idempotency: Option<&IdempotencyCompletion>,
     ) -> Result<(), ApplicationError> {
         let mut tx = self.pool.begin().await.map_err(|err| {
             tracing::error!(error = %err, "failed beginning manual memory transaction");
@@ -234,6 +236,9 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
         }
         insert_memory_tx(&mut tx, memory).await?;
         insert_outbox_event_tx(&mut tx, event).await?;
+        if let Some(idem) = idempotency {
+            complete_idempotency_tx(&mut tx, idem).await?;
+        }
 
         tx.commit().await.map_err(|err| {
             tracing::error!(error = %err, memory_id = %memory.id, "failed committing manual memory transaction");
@@ -248,6 +253,7 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
         source: &MemorySource,
         memories: &[MemoryRecord],
         events: &[OutboxEvent],
+        idempotency: Option<&IdempotencyCompletion>,
     ) -> Result<(), ApplicationError> {
         if memories.len() != events.len() {
             return Err(ApplicationError::Configuration(
@@ -266,6 +272,9 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
         }
         for event in events {
             insert_outbox_event_tx(&mut tx, event).await?;
+        }
+        if let Some(idem) = idempotency {
+            complete_idempotency_tx(&mut tx, idem).await?;
         }
 
         tx.commit().await.map_err(|err| {

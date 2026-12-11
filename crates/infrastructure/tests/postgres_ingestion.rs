@@ -1,5 +1,5 @@
-//! Live PostgreSQL integration tests for Milestone 02.1 transactional ingestion, outbox leases,
-//! dead-lettering, and request-level idempotency.
+//! Live PostgreSQL integration tests for Milestone 02.2 crash recovery,
+//! transactional outbox final-attempt dead-lettering, and fenced single-transaction idempotency.
 //!
 //! Marked `#[ignore]` so unit test suites run cleanly without Docker.
 //! Run when PostgreSQL is up via:
@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use sallavi_application::{
-    IdempotencyBeginOutcome, IdempotencyStore, ListMemoriesQuery, MemoryRepository,
-    OutboxRepository, TransactionalMemoryStore,
+    ApplicationError, IdempotencyBeginOutcome, IdempotencyCompletion, IdempotencyStore,
+    ListMemoriesQuery, MemoryRepository, OutboxRepository, TransactionalMemoryStore,
 };
 use sallavi_domain::{
     MemoryId, MemoryRecord, MemorySource, MemoryType, NewMemoryRecord, NewMemorySource,
@@ -79,6 +79,7 @@ async fn persists_source_memories_and_outbox_atomically_and_deletes_with_event()
             &source,
             std::slice::from_ref(&mem),
             std::slice::from_ref(&created_event),
+            None,
         )
         .await
         .expect("transactional batch save");
@@ -213,41 +214,266 @@ async fn outbox_recovers_expired_leases_prevents_concurrent_double_claim_and_dea
 
 #[tokio::test]
 #[ignore = "requires live PostgreSQL instance"]
-async fn idempotency_store_enforces_uniqueness_and_concurrency_in_postgres() {
-    let (_pool, _repo, _store, _outbox, idem) = setup_pg().await;
-    let key = format!("it-idem-{}", uuid::Uuid::new_v4());
-    let hash = sha256_hex(b"sample-request");
+async fn outbox_final_attempt_crash_moves_to_dead_letter_and_rejects_stale_worker() {
+    let (pool, _repo, _store, outbox_repo, _idem) = setup_pg().await;
 
-    assert_eq!(
-        idem.begin_request("POST /api/v1/memories/ingest", &key, &hash)
-            .await
-            .unwrap(),
-        IdempotencyBeginOutcome::Acquired
-    );
-    // Concurrent in-progress request returns conflict
-    assert!(matches!(
-        idem.begin_request("POST /api/v1/memories/ingest", &key, &hash)
-            .await
-            .unwrap_err(),
-        sallavi_application::ApplicationError::IdempotencyConflict(_)
-    ));
+    let dummy = MemoryRecord::new(NewMemoryRecord {
+        memory_type: MemoryType::Fact,
+        content: "Final attempt crash test".to_owned(),
+        source: "manual".to_owned(),
+        source_id: None,
+        importance: 0.7,
+        confidence: 0.9,
+        metadata: json!({}),
+    })
+    .unwrap();
 
-    idem.complete_request(
-        "POST /api/v1/memories/ingest",
-        &key,
-        201,
-        &json!({"ok": true}),
+    let mut event = OutboxEvent::memory_created(&dummy);
+    event.max_attempts = 1;
+    outbox_repo.create_event(&event).await.unwrap();
+
+    let claimed = outbox_repo
+        .claim_pending("worker-crash", Duration::from_secs(30), 10)
+        .await
+        .unwrap();
+    let rec = claimed.into_iter().find(|e| e.id == event.id).unwrap();
+    assert_eq!(rec.attempts, 1);
+    assert_eq!(rec.max_attempts, 1);
+
+    // Expire lease while on final attempt (attempts == max_attempts).
+    sqlx::query(
+        "UPDATE outbox_events SET locked_until = NOW() - INTERVAL '5 seconds', last_error = 'prior worker error' WHERE id = $1",
     )
+    .bind(event.id.as_uuid())
+    .execute(&pool)
     .await
     .unwrap();
 
-    assert_eq!(
-        idem.begin_request("POST /api/v1/memories/ingest", &key, &hash)
+    // Stale worker cannot complete or fail after lease expiry.
+    assert!(
+        !outbox_repo
+            .mark_processed(event.id, "worker-crash")
             .await
-            .unwrap(),
+            .unwrap()
+    );
+    assert!(matches!(
+        outbox_repo
+            .record_failure(event.id, "worker-crash", "late fail", Utc::now())
+            .await
+            .unwrap_err(),
+        ApplicationError::Persistence(_)
+    ));
+
+    let report = outbox_repo.recover_expired_leases().await.unwrap();
+    assert!(report.moved_to_dead_letter >= 1);
+
+    let (status, locked_by, locked_until, last_error): (
+        String,
+        Option<String>,
+        Option<chrono::DateTime<Utc>>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT status, locked_by, locked_until, last_error FROM outbox_events WHERE id = $1",
+    )
+    .bind(event.id.as_uuid())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "dead_letter");
+    assert!(locked_by.is_none());
+    assert!(locked_until.is_none());
+    assert!(
+        last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("prior worker error")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL instance"]
+async fn idempotency_handles_concurrent_requests_in_postgres() {
+    let (_pool, _repo, _store, _outbox, idem) = setup_pg().await;
+    let endpoint = "POST /api/v1/memories";
+    let key_conc = format!("it-conc-{}", uuid::Uuid::new_v4());
+    let hash = sha256_hex(b"concurrent-request");
+
+    // Concurrent requests with identical key: exactly one acquires, the other gets Conflict.
+    let (res_one, res_two) = tokio::join!(
+        idem.begin_request(endpoint, &key_conc, &hash, "api-1", Duration::from_secs(30)),
+        idem.begin_request(endpoint, &key_conc, &hash, "api-2", Duration::from_secs(30)),
+    );
+    let acquired_first = matches!(res_one, Ok(IdempotencyBeginOutcome::Acquired(_)))
+        && matches!(res_two, Err(ApplicationError::IdempotencyConflict(_)));
+    let acquired_second = matches!(res_two, Ok(IdempotencyBeginOutcome::Acquired(_)))
+        && matches!(res_one, Err(ApplicationError::IdempotencyConflict(_)));
+    assert!(acquired_first ^ acquired_second);
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL instance"]
+async fn idempotency_recovers_abandoned_leases_fences_stale_and_commits_atomically() {
+    let (pool, repo, store, _outbox, idem) = setup_pg().await;
+    let endpoint = "POST /api/v1/memories";
+    let hash = sha256_hex(b"concurrent-request");
+
+    // Abandoned lease recovery + stale worker fencing + atomic commit + exact JSON retry.
+    let key_fence = format!("it-fence-{}", uuid::Uuid::new_v4());
+    let stale_lease = match idem
+        .begin_request(
+            endpoint,
+            &key_fence,
+            &hash,
+            "worker-1",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+    {
+        IdempotencyBeginOutcome::Acquired(lease) => lease,
+        IdempotencyBeginOutcome::Completed { .. } => panic!("expected lease"),
+    };
+
+    // Payload mismatch is rejected.
+    let wrong_hash = sha256_hex(b"different-request");
+    assert!(matches!(
+        idem.begin_request(
+            endpoint,
+            &key_fence,
+            &wrong_hash,
+            "worker-2",
+            Duration::from_secs(30)
+        )
+        .await
+        .unwrap_err(),
+        ApplicationError::IdempotencyConflict(_)
+    ));
+
+    // Expire worker-1 lease and let worker-2 recover it.
+    sqlx::query(
+        "UPDATE ingestion_requests SET lease_expires_at = NOW() - INTERVAL '5 seconds' WHERE endpoint = $1 AND idempotency_key = $2",
+    )
+    .bind(endpoint)
+    .bind(&key_fence)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let fresh_lease = match idem
+        .begin_request(
+            endpoint,
+            &key_fence,
+            &hash,
+            "worker-2",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+    {
+        IdempotencyBeginOutcome::Acquired(lease) => lease,
+        IdempotencyBeginOutcome::Completed { .. } => panic!("expected takeover lease"),
+    };
+    assert!(fresh_lease.fencing_token > stale_lease.fencing_token);
+
+    // Stale worker tries to commit memory + outbox + completion: entire tx rolls back.
+    let stale_mem = MemoryRecord::new(NewMemoryRecord {
+        memory_type: MemoryType::Fact,
+        content: "Stale worker memory must roll back".to_owned(),
+        source: "manual".to_owned(),
+        source_id: None,
+        importance: 0.9,
+        confidence: 0.95,
+        metadata: json!({}),
+    })
+    .unwrap();
+    let stale_err = store
+        .save_manual_memory(
+            None,
+            &stale_mem,
+            &OutboxEvent::memory_created(&stale_mem),
+            Some(&IdempotencyCompletion {
+                lease: stale_lease,
+                status_code: 201,
+                response_body: json!({"stale": true}),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        stale_err,
+        ApplicationError::IdempotencyConflict(_)
+    ));
+    assert!(repo.find_by_id(stale_mem.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL instance"]
+async fn idempotency_commits_atomically_and_replays_exact_json() {
+    let (_pool, repo, store, _outbox, idem) = setup_pg().await;
+    let endpoint = "POST /api/v1/memories";
+    let key_atomic = format!("it-atomic-{}", uuid::Uuid::new_v4());
+    let hash = sha256_hex(b"atomic-request");
+    let fresh_lease = match idem
+        .begin_request(
+            endpoint,
+            &key_atomic,
+            &hash,
+            "worker-1",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap()
+    {
+        IdempotencyBeginOutcome::Acquired(lease) => lease,
+        IdempotencyBeginOutcome::Completed { .. } => panic!("expected lease"),
+    };
+
+    // Fresh worker commits memory + outbox + exact JSON response in one transaction.
+    let fresh_mem = MemoryRecord::new(NewMemoryRecord {
+        memory_type: MemoryType::Preference,
+        content: "Exact JSON precision memory".to_owned(),
+        source: "manual".to_owned(),
+        source_id: None,
+        importance: 0.9,
+        confidence: 0.95,
+        metadata: json!({}),
+    })
+    .unwrap();
+    let expected_json = json!({
+        "memory": {
+            "id": fresh_mem.id.as_uuid(),
+            "importance": 0.9,
+            "confidence": 0.95
+        }
+    });
+    store
+        .save_manual_memory(
+            None,
+            &fresh_mem,
+            &OutboxEvent::memory_created(&fresh_mem),
+            Some(&IdempotencyCompletion {
+                lease: fresh_lease,
+                status_code: 201,
+                response_body: expected_json.clone(),
+            }),
+        )
+        .await
+        .unwrap();
+
+    assert!(repo.find_by_id(fresh_mem.id).await.unwrap().is_some());
+    assert_eq!(
+        idem.begin_request(
+            endpoint,
+            &key_atomic,
+            &hash,
+            "worker-3",
+            Duration::from_secs(30)
+        )
+        .await
+        .unwrap(),
         IdempotencyBeginOutcome::Completed {
             status_code: 201,
-            response_body: json!({"ok": true})
+            response_body: expected_json,
         }
     );
 }
@@ -255,7 +481,18 @@ async fn idempotency_store_enforces_uniqueness_and_concurrency_in_postgres() {
 #[tokio::test]
 #[ignore = "requires live PostgreSQL instance"]
 async fn rolls_back_transaction_when_duplicate_memory_id_conflicts() {
-    let (_pool, repo, store, _outbox, _idem) = setup_pg().await;
+    let (pool, repo, store, _outbox, idem) = setup_pg().await;
+    let endpoint = "POST /api/v1/memories/ingest";
+    let key = format!("it-rollback-{}", uuid::Uuid::new_v4());
+    let hash = sha256_hex(b"rollback-batch");
+    let lease = match idem
+        .begin_request(endpoint, &key, &hash, "worker-rb", Duration::from_secs(30))
+        .await
+        .unwrap()
+    {
+        IdempotencyBeginOutcome::Acquired(lease) => lease,
+        IdempotencyBeginOutcome::Completed { .. } => panic!("expected acquired"),
+    };
 
     let source = MemorySource::new(NewMemorySource {
         kind: SourceKind::Manual,
@@ -286,12 +523,28 @@ async fn rolls_back_transaction_when_duplicate_memory_id_conflicts() {
     ];
 
     let err = store
-        .save_ingested_batch(&source, &[mem1.clone(), mem2], &events)
+        .save_ingested_batch(
+            &source,
+            &[mem1.clone(), mem2],
+            &events,
+            Some(&IdempotencyCompletion {
+                lease,
+                status_code: 201,
+                response_body: json!({"should_not_commit": true}),
+            }),
+        )
         .await
         .unwrap_err();
-    assert!(matches!(
-        err,
-        sallavi_application::ApplicationError::Persistence(_)
-    ));
+    assert!(matches!(err, ApplicationError::Persistence(_)));
     assert!(repo.find_by_id(mem1.id).await.unwrap().is_none());
+
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM ingestion_requests WHERE endpoint = $1 AND idempotency_key = $2",
+    )
+    .bind(endpoint)
+    .bind(&key)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "in_progress");
 }

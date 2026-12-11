@@ -43,8 +43,11 @@ Copy-Item .env.example .env
 
 - Edit `.env`:
   - Replace `POSTGRES_PASSWORD` (and the matching password inside `DATABASE_URL`).
-  - Outside local development (`SALLAVI_ENV=production` or `staging`), `AI_WORKER_INTERNAL_TOKEN` **must** be set on both Rust and Python services (startup fails closed if missing).
-  - For request-level idempotency, clients may pass an `Idempotency-Key` header on `POST /api/v1/memories` and `POST /api/v1/memories/ingest`.
+  - **Internal vs. Public Security**:
+    - `AI_WORKER_INTERNAL_TOKEN` protects **internal Rust-to-Python (`sallavi-api` -> `apps/ai-worker`)** calls and is verified using constant-time comparison. Outside local development (`SALLAVI_ENV=production` or `staging`), startup fails closed if it is unset.
+    - Keep `API_HOST=127.0.0.1` and `AI_WORKER_HOST=127.0.0.1` for easy local development on loopback.
+    - **Public Exposure Warning**: The Rust API does **not** yet implement client authentication or authorization. Never expose `sallavi-api` directly to public or untrusted networks without placing an authenticated gateway or auth layer in front of it.
+  - For crash-safe request idempotency, clients may pass an `Idempotency-Key` header on `POST /api/v1/memories` and `POST /api/v1/memories/ingest`.
   - To enable AI extraction (`POST /api/v1/memories/ingest`), configure:
   - `SALLAVI_EXTRACTION_PROVIDER=openai_compatible`
   - `SALLAVI_EXTRACTION_BASE_URL` (e.g., `http://127.0.0.1:11434/v1` for local Ollama or `https://api.openai.com/v1`)
@@ -168,6 +171,15 @@ Invoke-RestMethod "http://127.0.0.1:8080/api/v1/memories/$($created.memory.id)"
 # Delete memory atomically (creates memory.deleted outbox event)
 Invoke-RestMethod -Method Delete "http://127.0.0.1:8080/api/v1/memories/$($created.memory.id)"
 ```
+
+---
+
+## Reliability & Crash-Recovery Guarantees (Milestone 02.2)
+
+- **Atomic Single-Transaction Persistence**: On `POST /api/v1/memories` and `POST /api/v1/memories/ingest`, `memory_sources`, `memories`, `outbox_events`, and `ingestion_requests` completion (with the exact JSON response) commit inside **one PostgreSQL transaction**. A crash before commit leaves no partial memory or completed idempotency record; a crash after commit replays the cached response verbatim.
+- **Fenced Idempotency Leases**: Active requests hold an `owner_id`, `lease_expires_at`, and monotonically increasing `fencing_token`. Abandoned `in_progress` leases are safely taken over once expired, while late stale workers are rejected and rolled back before committing memories or outbox events.
+- **Outbox Lease Recovery & Final-Attempt Dead-Lettering**: Workers claim events with `FOR UPDATE SKIP LOCKED` and must still own an unexpired lease (`locked_by` + `locked_until > NOW()`) to complete or fail an event. Expired `processing` leases with `attempts < max_attempts` recover to `failed` for retry; expired leases with `attempts >= max_attempts` transition to `dead_letter` with cleared lease fields and preserved `last_error`.
+- **Architecture Details**: See [`docs/architecture.md`](docs/architecture.md).
 
 ---
 

@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -8,7 +9,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use sallavi_application::{
-    CreateManualMemoryInput, IdempotencyBeginOutcome, IngestDocumentInput, IngestMemoryInput,
+    ApplicationError, CreateManualMemoryInput, CreatedMemoryResult, IdempotencyBeginOutcome,
+    IdempotencyLease, IngestDocumentInput, IngestMemoryInput, IngestionResult,
 };
 use sallavi_domain::{
     MemoryId, MemoryRecord, MemoryType, SourceKind, max_base64_chars_for_bytes, sha256_hex,
@@ -22,6 +24,7 @@ use crate::error::{ApiError, ErrorResponse};
 use crate::state::{AppState, MemoryServices};
 
 const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+const IDEMPOTENCY_LEASE_SECS: u64 = 60;
 
 /// Serialized authoritative memory record returned by SALLAVI HTTP endpoints.
 #[derive(Debug, Serialize, ToSchema)]
@@ -38,19 +41,55 @@ pub struct MemoryDto {
     pub updated_at: DateTime<Utc>,
 }
 
-impl From<MemoryRecord> for MemoryDto {
-    fn from(record: MemoryRecord) -> Self {
+impl From<&MemoryRecord> for MemoryDto {
+    fn from(record: &MemoryRecord) -> Self {
         Self {
             id: record.id.as_uuid(),
             memory_type: record.memory_type.as_str().to_owned(),
             content: record.content.as_str().to_owned(),
-            source: record.source,
+            source: record.source.clone(),
             source_id: record.source_id.map(|id| id.as_uuid()),
             importance: record.importance.value(),
             confidence: record.confidence.value(),
-            metadata: record.metadata,
+            metadata: record.metadata.clone(),
             created_at: record.created_at,
             updated_at: record.updated_at,
+        }
+    }
+}
+
+impl From<MemoryRecord> for MemoryDto {
+    fn from(record: MemoryRecord) -> Self {
+        Self::from(&record)
+    }
+}
+
+impl From<&CreatedMemoryResult> for CreateMemoryHttpResponse {
+    fn from(result: &CreatedMemoryResult) -> Self {
+        Self {
+            memory: MemoryDto::from(&result.memory),
+            source_id: result.source.id.as_uuid(),
+            outbox_event_id: result.outbox_event_id.as_uuid(),
+        }
+    }
+}
+
+impl From<&IngestionResult> for IngestMemoriesHttpResponse {
+    fn from(result: &IngestionResult) -> Self {
+        Self {
+            source_id: result.source.id.as_uuid(),
+            source_type: result.source.kind.as_str().to_owned(),
+            source_title: result.source.title.clone(),
+            extraction_provider: result.extraction_provider.clone(),
+            extraction_model: result.extraction_model.clone(),
+            prompt_version: result.prompt_version.clone(),
+            duplicates_removed: result.duplicates_removed,
+            memories: result.memories.iter().map(MemoryDto::from).collect(),
+            outbox_event_ids: result
+                .outbox_event_ids
+                .iter()
+                .map(sallavi_domain::OutboxEventId::as_uuid)
+                .collect(),
         }
     }
 }
@@ -250,6 +289,48 @@ fn decode_ingest_document(
     })
 }
 
+fn serialize_exact_json<T: Serialize>(payload: &T) -> Result<Value, ApplicationError> {
+    let text = serde_json::to_string(payload)
+        .map_err(|_| ApplicationError::Configuration("failed serializing response".to_owned()))?;
+    serde_json::from_str(&text)
+        .map_err(|_| ApplicationError::Configuration("failed parsing cached response".to_owned()))
+}
+
+async fn acquire_idempotency_or_replay(
+    services: &MemoryServices,
+    headers: &HeaderMap,
+    endpoint: &str,
+    request_hash: &str,
+) -> Result<Result<Option<IdempotencyLease>, Response>, ApiError> {
+    let Some(key) = extract_idempotency_key(headers)? else {
+        return Ok(Ok(None));
+    };
+    let Some(idem_store) = &services.idempotency else {
+        return Ok(Ok(None));
+    };
+
+    let owner_id = Uuid::new_v4().to_string();
+    match idem_store
+        .begin_request(
+            endpoint,
+            &key,
+            request_hash,
+            &owner_id,
+            Duration::from_secs(IDEMPOTENCY_LEASE_SECS),
+        )
+        .await?
+    {
+        IdempotencyBeginOutcome::Acquired(lease) => Ok(Ok(Some(lease))),
+        IdempotencyBeginOutcome::Completed {
+            status_code,
+            response_body,
+        } => {
+            let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::CREATED);
+            Ok(Err((status, Json(response_body)).into_response()))
+        }
+    }
+}
+
 /// Creates a memory manually without requiring an AI extraction provider.
 #[utoipa::path(
     post,
@@ -272,20 +353,18 @@ pub async fn create_memory(
     Json(body): Json<CreateMemoryHttpRequest>,
 ) -> Result<Response, ApiError> {
     let services = require_memory_services(&state)?;
-    let idempotency_key = extract_idempotency_key(&headers)?;
     let request_hash = hash_request_payload(&body)?;
-
-    if let (Some(key), Some(idem_store)) = (&idempotency_key, &services.idempotency)
-        && let IdempotencyBeginOutcome::Completed {
-            status_code,
-            response_body,
-        } = idem_store
-            .begin_request("POST /api/v1/memories", key, &request_hash)
-            .await?
+    let lease = match acquire_idempotency_or_replay(
+        services,
+        &headers,
+        "POST /api/v1/memories",
+        &request_hash,
+    )
+    .await?
     {
-        let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::CREATED);
-        return Ok((status, Json(response_body)).into_response());
-    }
+        Ok(lease) => lease,
+        Err(cached_response) => return Ok(cached_response),
+    };
 
     let execution = async {
         let memory_type = MemoryType::from_str(&body.memory_type).map_err(|err| {
@@ -300,47 +379,32 @@ pub async fn create_memory(
 
         let result = services
             .create_manual
-            .execute(CreateManualMemoryInput {
-                memory_type,
-                content: body.content,
-                source_type,
-                source_title: body.source_title,
-                external_ref: body.external_ref,
-                importance: body.importance,
-                confidence: body.confidence,
-                metadata: body.metadata.unwrap_or(Value::Null),
-            })
+            .execute_with_idempotency(
+                CreateManualMemoryInput {
+                    memory_type,
+                    content: body.content,
+                    source_type,
+                    source_title: body.source_title,
+                    external_ref: body.external_ref,
+                    importance: body.importance,
+                    confidence: body.confidence,
+                    metadata: body.metadata.unwrap_or(Value::Null),
+                },
+                lease.clone(),
+                StatusCode::CREATED.as_u16(),
+                |res| serialize_exact_json(&CreateMemoryHttpResponse::from(res)),
+            )
             .await?;
 
-        Ok::<CreateMemoryHttpResponse, ApiError>(CreateMemoryHttpResponse {
-            memory: MemoryDto::from(result.memory),
-            source_id: result.source.id.as_uuid(),
-            outbox_event_id: result.outbox_event_id.as_uuid(),
-        })
+        Ok::<CreateMemoryHttpResponse, ApiError>(CreateMemoryHttpResponse::from(&result))
     }
     .await;
 
     match execution {
-        Ok(payload) => {
-            if let (Some(key), Some(idem_store)) = (&idempotency_key, &services.idempotency) {
-                let json_text =
-                    serde_json::to_string(&payload).map_err(|_| ApiError::internal())?;
-                let json_val: Value =
-                    serde_json::from_str(&json_text).map_err(|_| ApiError::internal())?;
-                idem_store
-                    .complete_request(
-                        "POST /api/v1/memories",
-                        key,
-                        StatusCode::CREATED.as_u16(),
-                        &json_val,
-                    )
-                    .await?;
-            }
-            Ok((StatusCode::CREATED, Json(payload)).into_response())
-        }
+        Ok(payload) => Ok((StatusCode::CREATED, Json(payload)).into_response()),
         Err(err) => {
-            if let (Some(key), Some(idem_store)) = (&idempotency_key, &services.idempotency) {
-                let _ = idem_store.fail_request("POST /api/v1/memories", key).await;
+            if let (Some(lease), Some(idem_store)) = (&lease, &services.idempotency) {
+                let _ = idem_store.fail_request(lease).await;
             }
             Err(err)
         }
@@ -373,20 +437,18 @@ pub async fn ingest_memories(
     Json(body): Json<IngestMemoriesHttpRequest>,
 ) -> Result<Response, ApiError> {
     let services = require_memory_services(&state)?;
-    let idempotency_key = extract_idempotency_key(&headers)?;
     let request_hash = hash_request_payload(&body)?;
-
-    if let (Some(key), Some(idem_store)) = (&idempotency_key, &services.idempotency)
-        && let IdempotencyBeginOutcome::Completed {
-            status_code,
-            response_body,
-        } = idem_store
-            .begin_request("POST /api/v1/memories/ingest", key, &request_hash)
-            .await?
+    let lease = match acquire_idempotency_or_replay(
+        services,
+        &headers,
+        "POST /api/v1/memories/ingest",
+        &request_hash,
+    )
+    .await?
     {
-        let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::CREATED);
-        return Ok((status, Json(response_body)).into_response());
-    }
+        Ok(lease) => lease,
+        Err(cached_response) => return Ok(cached_response),
+    };
 
     let execution = async {
         let default_source = if body.document.is_some() {
@@ -408,57 +470,30 @@ pub async fn ingest_memories(
 
         let result = services
             .ingest
-            .execute(IngestMemoryInput {
-                content: body.content,
-                document,
-                source_type,
-                source_title: body.source_title,
-                external_ref: body.external_ref,
-                metadata: body.metadata.unwrap_or(Value::Null),
-            })
+            .execute_with_idempotency(
+                IngestMemoryInput {
+                    content: body.content,
+                    document,
+                    source_type,
+                    source_title: body.source_title,
+                    external_ref: body.external_ref,
+                    metadata: body.metadata.unwrap_or(Value::Null),
+                },
+                lease.clone(),
+                StatusCode::CREATED.as_u16(),
+                |res| serialize_exact_json(&IngestMemoriesHttpResponse::from(res)),
+            )
             .await?;
 
-        Ok::<IngestMemoriesHttpResponse, ApiError>(IngestMemoriesHttpResponse {
-            source_id: result.source.id.as_uuid(),
-            source_type: result.source.kind.as_str().to_owned(),
-            source_title: result.source.title,
-            extraction_provider: result.extraction_provider,
-            extraction_model: result.extraction_model,
-            prompt_version: result.prompt_version,
-            duplicates_removed: result.duplicates_removed,
-            memories: result.memories.into_iter().map(MemoryDto::from).collect(),
-            outbox_event_ids: result
-                .outbox_event_ids
-                .into_iter()
-                .map(|id| id.as_uuid())
-                .collect(),
-        })
+        Ok::<IngestMemoriesHttpResponse, ApiError>(IngestMemoriesHttpResponse::from(&result))
     }
     .await;
 
     match execution {
-        Ok(payload) => {
-            if let (Some(key), Some(idem_store)) = (&idempotency_key, &services.idempotency) {
-                let json_text =
-                    serde_json::to_string(&payload).map_err(|_| ApiError::internal())?;
-                let json_val: Value =
-                    serde_json::from_str(&json_text).map_err(|_| ApiError::internal())?;
-                idem_store
-                    .complete_request(
-                        "POST /api/v1/memories/ingest",
-                        key,
-                        StatusCode::CREATED.as_u16(),
-                        &json_val,
-                    )
-                    .await?;
-            }
-            Ok((StatusCode::CREATED, Json(payload)).into_response())
-        }
+        Ok(payload) => Ok((StatusCode::CREATED, Json(payload)).into_response()),
         Err(err) => {
-            if let (Some(key), Some(idem_store)) = (&idempotency_key, &services.idempotency) {
-                let _ = idem_store
-                    .fail_request("POST /api/v1/memories/ingest", key)
-                    .await;
+            if let (Some(lease), Some(idem_store)) = (&lease, &services.idempotency) {
+                let _ = idem_store.fail_request(lease).await;
             }
             Err(err)
         }

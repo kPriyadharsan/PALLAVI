@@ -86,12 +86,23 @@ pub trait MemorySourceRepository: Send + Sync {
     ) -> Result<Option<MemorySource>, ApplicationError>;
 }
 
+/// Outcome summary from recovering expired outbox processing leases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OutboxRecoveryReport {
+    pub recovered_for_retry: u64,
+    pub moved_to_dead_letter: u64,
+}
+
 /// Durable transactional outbox contract bridging memory mutations to downstream workers.
 #[async_trait]
 pub trait OutboxRepository: Send + Sync {
     async fn create_event(&self, event: &OutboxEvent) -> Result<(), ApplicationError>;
 
-    /// Atomically claims up to `limit` due or expired-lease events for `worker_id`.
+    /// Reaps expired `'processing'` leases: transitions final attempts (`attempts >= max_attempts`)
+    /// to `dead_letter` and returns remaining eligible events to `failed` for retry.
+    async fn recover_expired_leases(&self) -> Result<OutboxRecoveryReport, ApplicationError>;
+
+    /// Atomically claims up to `limit` due events for `worker_id` after recovering expired leases.
     async fn claim_pending(
         &self,
         worker_id: &str,
@@ -99,14 +110,15 @@ pub trait OutboxRepository: Send + Sync {
         limit: u32,
     ) -> Result<Vec<OutboxEvent>, ApplicationError>;
 
-    /// Idempotently marks an event processed and clears lease ownership.
+    /// Marks an actively leased event processed and clears lease ownership.
     async fn mark_processed(
         &self,
         event_id: OutboxEventId,
         worker_id: &str,
     ) -> Result<bool, ApplicationError>;
 
-    /// Records a worker failure, clears lease ownership, and transitions to `failed` or `dead_letter`.
+    /// Records a worker failure for an actively leased event, clears lease ownership,
+    /// and transitions to `failed` or `dead_letter`.
     async fn record_failure(
         &self,
         event_id: OutboxEventId,
@@ -116,10 +128,27 @@ pub trait OutboxRepository: Send + Sync {
     ) -> Result<OutboxStatus, ApplicationError>;
 }
 
+/// Fenced lease token proving ownership of an in-flight idempotent HTTP request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyLease {
+    pub endpoint: String,
+    pub key: String,
+    pub owner_id: String,
+    pub fencing_token: i64,
+}
+
+/// Payload persisted atomically alongside memories and outbox events inside one DB transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyCompletion {
+    pub lease: IdempotencyLease,
+    pub status_code: u16,
+    pub response_body: Value,
+}
+
 /// Outcome of beginning an idempotent HTTP request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdempotencyBeginOutcome {
-    Acquired,
+    Acquired(IdempotencyLease),
     Completed {
         status_code: u16,
         response_body: Value,
@@ -134,20 +163,14 @@ pub trait IdempotencyStore: Send + Sync {
         endpoint: &str,
         key: &str,
         request_hash: &str,
+        owner_id: &str,
+        lease_duration: Duration,
     ) -> Result<IdempotencyBeginOutcome, ApplicationError>;
 
-    async fn complete_request(
-        &self,
-        endpoint: &str,
-        key: &str,
-        status_code: u16,
-        response_body: &Value,
-    ) -> Result<(), ApplicationError>;
-
-    async fn fail_request(&self, endpoint: &str, key: &str) -> Result<(), ApplicationError>;
+    async fn fail_request(&self, lease: &IdempotencyLease) -> Result<(), ApplicationError>;
 }
 
-/// Atomic unit-of-work contract ensuring sources, memories, and outbox events commit together.
+/// Atomic unit-of-work contract ensuring sources, memories, outbox events, and idempotency commit together.
 #[async_trait]
 pub trait TransactionalMemoryStore: Send + Sync {
     async fn save_manual_memory(
@@ -155,6 +178,7 @@ pub trait TransactionalMemoryStore: Send + Sync {
         source: Option<&MemorySource>,
         memory: &MemoryRecord,
         event: &OutboxEvent,
+        idempotency: Option<&IdempotencyCompletion>,
     ) -> Result<(), ApplicationError>;
 
     async fn save_ingested_batch(
@@ -162,6 +186,7 @@ pub trait TransactionalMemoryStore: Send + Sync {
         source: &MemorySource,
         memories: &[MemoryRecord],
         events: &[OutboxEvent],
+        idempotency: Option<&IdempotencyCompletion>,
     ) -> Result<(), ApplicationError>;
 
     async fn delete_memory_with_event(

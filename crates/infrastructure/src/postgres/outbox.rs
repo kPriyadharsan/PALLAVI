@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sallavi_application::{ApplicationError, OutboxRepository};
+use sallavi_application::{ApplicationError, OutboxRecoveryReport, OutboxRepository};
 use sallavi_domain::{
     DomainError, OutboxAggregateType, OutboxEvent, OutboxEventId, OutboxEventType, OutboxStatus,
 };
@@ -73,6 +73,64 @@ pub(crate) async fn insert_outbox_event_tx(
     Ok(())
 }
 
+async fn recover_expired_leases_tx(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<OutboxRecoveryReport, ApplicationError> {
+    let rows = sqlx::query(
+        r"
+        WITH expired AS (
+            SELECT id
+            FROM outbox_events
+            WHERE status = 'processing'
+              AND locked_until IS NOT NULL
+              AND locked_until <= NOW()
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE outbox_events AS target
+        SET status = CASE
+                WHEN target.attempts >= target.max_attempts THEN 'dead_letter'
+                ELSE 'failed'
+            END,
+            available_at = CASE
+                WHEN target.attempts >= target.max_attempts THEN target.available_at
+                ELSE NOW()
+            END,
+            locked_by = NULL,
+            locked_until = NULL,
+            last_error = COALESCE(
+                NULLIF(target.last_error, ''),
+                CASE
+                    WHEN target.attempts >= target.max_attempts
+                        THEN 'processing lease expired on final attempt'
+                    ELSE 'processing lease expired; recovered for retry'
+                END
+            )
+        FROM expired
+        WHERE target.id = expired.id
+        RETURNING target.status
+        ",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "failed recovering expired outbox leases");
+        ApplicationError::Persistence("failed recovering expired outbox leases".to_owned())
+    })?;
+
+    let mut report = OutboxRecoveryReport::default();
+    for row in rows {
+        let status: String = row.try_get("status").map_err(|err| {
+            ApplicationError::Persistence(format!("invalid recovered status: {err}"))
+        })?;
+        match status.as_str() {
+            "dead_letter" => report.moved_to_dead_letter += 1,
+            "failed" => report.recovered_for_retry += 1,
+            _ => {}
+        }
+    }
+    Ok(report)
+}
+
 #[async_trait]
 impl OutboxRepository for PgOutboxRepository {
     async fn create_event(&self, event: &OutboxEvent) -> Result<(), ApplicationError> {
@@ -86,6 +144,19 @@ impl OutboxRepository for PgOutboxRepository {
             ApplicationError::Persistence("failed committing outbox event".to_owned())
         })?;
         Ok(())
+    }
+
+    async fn recover_expired_leases(&self) -> Result<OutboxRecoveryReport, ApplicationError> {
+        let mut tx = self.pool.begin().await.map_err(|err| {
+            tracing::error!(error = %err, "failed starting lease recovery transaction");
+            ApplicationError::Persistence("failed starting database transaction".to_owned())
+        })?;
+        let report = recover_expired_leases_tx(&mut tx).await?;
+        tx.commit().await.map_err(|err| {
+            tracing::error!(error = %err, "failed committing lease recovery transaction");
+            ApplicationError::Persistence("failed committing lease recovery".to_owned())
+        })?;
+        Ok(report)
     }
 
     async fn claim_pending(
@@ -104,17 +175,21 @@ impl OutboxRepository for PgOutboxRepository {
         let clamped_limit = i64::from(limit.clamp(1, 500));
         let lease_secs = lease_duration.as_secs_f64().max(1.0);
 
+        let mut tx = self.pool.begin().await.map_err(|err| {
+            tracing::error!(error = %err, "failed starting claim transaction");
+            ApplicationError::Persistence("failed starting database transaction".to_owned())
+        })?;
+
+        let _recovery = recover_expired_leases_tx(&mut tx).await?;
+
         let rows = sqlx::query(
             r"
             WITH claimed AS (
                 SELECT id
                 FROM outbox_events
                 WHERE attempts < max_attempts
-                  AND (
-                      (status IN ('pending', 'failed') AND available_at <= NOW())
-                      OR
-                      (status = 'processing' AND locked_until IS NOT NULL AND locked_until <= NOW())
-                  )
+                  AND status IN ('pending', 'failed')
+                  AND available_at <= NOW()
                 ORDER BY available_at ASC, created_at ASC
                 LIMIT $1
                 FOR UPDATE SKIP LOCKED
@@ -146,11 +221,16 @@ impl OutboxRepository for PgOutboxRepository {
         .bind(clamped_limit)
         .bind(trimmed_worker)
         .bind(lease_secs)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await
         .map_err(|err| {
             tracing::error!(error = %err, worker_id = %trimmed_worker, "failed claiming pending outbox events");
             ApplicationError::Persistence("failed claiming pending outbox events".to_owned())
+        })?;
+
+        tx.commit().await.map_err(|err| {
+            tracing::error!(error = %err, "failed committing claim transaction");
+            ApplicationError::Persistence("failed committing outbox claim".to_owned())
         })?;
 
         rows.iter().map(map_outbox_row).collect()
@@ -165,15 +245,15 @@ impl OutboxRepository for PgOutboxRepository {
             r"
             UPDATE outbox_events
             SET status = 'processed',
-                processed_at = COALESCE(processed_at, NOW()),
+                processed_at = NOW(),
                 locked_by = NULL,
                 locked_until = NULL,
                 last_error = NULL
             WHERE id = $1
-              AND (
-                  status = 'processed'
-                  OR (status = 'processing' AND locked_by = $2)
-              )
+              AND status = 'processing'
+              AND locked_by = $2
+              AND locked_until IS NOT NULL
+              AND locked_until > NOW()
             ",
         )
         .bind(event_id.as_uuid())
@@ -210,6 +290,8 @@ impl OutboxRepository for PgOutboxRepository {
             WHERE id = $1
               AND status = 'processing'
               AND locked_by = $2
+              AND locked_until IS NOT NULL
+              AND locked_until > NOW()
             RETURNING status
             ",
         )
@@ -226,7 +308,7 @@ impl OutboxRepository for PgOutboxRepository {
 
         let Some(row) = row else {
             return Err(ApplicationError::from(DomainError::Conflict(format!(
-                "outbox event '{event_id}' is not actively leased by worker '{worker_id}'"
+                "outbox event '{event_id}' does not hold an active lease for worker '{worker_id}'"
             ))));
         };
 
