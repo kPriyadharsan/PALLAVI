@@ -1,5 +1,5 @@
 {
-  "collection_name": "sallavi_memories",
+  "collection_name": "pallavi_memories",
   "dense_vector_name": "dense",
   "dense_dimension": 1024,
   "distance": "cosine",

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sallavi_application::{
+use pallavi_application::{
     ApplicationError, IdempotencyBeginOutcome, IdempotencyCompletion, IdempotencyLease,
     IdempotencyStore,
 };

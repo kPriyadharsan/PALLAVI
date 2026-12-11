@@ -3,8 +3,8 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use sallavi_application::{VectorCollectionSpec, VectorDistanceMetric};
-use sallavi_domain::validate_collection_name;
+use pallavi_application::{VectorCollectionSpec, VectorDistanceMetric};
+use pallavi_domain::validate_collection_name;
 use thiserror::Error;
 
 /// Secret wrapper that redacts sensitive credentials in logs and `Debug` output.
@@ -54,7 +54,7 @@ impl Environment {
             "staging" | "stage" => Ok(Self::Staging),
             "production" | "prod" => Ok(Self::Production),
             other => Err(ConfigError::InvalidValue {
-                key: "SALLAVI_ENV",
+                key: "PALLAVI_ENV",
                 reason: format!("unsupported value '{other}'"),
             }),
         }
@@ -160,9 +160,10 @@ impl AppConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let environment = match lookup("SALLAVI_ENV") {
-            Some(v) if !v.trim().is_empty() => Environment::parse(&v)?,
-            _ => Environment::Development,
+        let environment = match optional_with_legacy_fallback(&lookup, "PALLAVI_ENV", "SALLAVI_ENV")
+        {
+            Some(v) => Environment::parse(&v)?,
+            None => Environment::Development,
         };
 
         let log_format = match lookup("LOG_FORMAT") {
@@ -232,6 +233,30 @@ where
         .filter(|v| !v.is_empty())
 }
 
+/// Temporary migration alias: prefers `primary` (`PALLAVI_*`), falling back to `legacy` (`SALLAVI_*`).
+fn optional_with_legacy_fallback<F>(lookup: &F, primary: &str, legacy: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    optional_non_empty(lookup, primary).or_else(|| optional_non_empty(lookup, legacy))
+}
+
+fn parse_positive_u64_value(raw: &str, key: &'static str) -> Result<u64, ConfigError> {
+    let parsed = raw
+        .parse::<u64>()
+        .map_err(|err| ConfigError::InvalidValue {
+            key,
+            reason: format!("expected positive integer: {err}"),
+        })?;
+    if parsed == 0 {
+        return Err(ConfigError::InvalidValue {
+            key,
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+    Ok(parsed)
+}
+
 fn parse_u16_or_default<F>(lookup: &F, key: &'static str, default: u16) -> Result<u16, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
@@ -255,22 +280,26 @@ where
 {
     match optional_non_empty(lookup, key) {
         None => Ok(default),
-        Some(raw) => {
-            let parsed = raw
-                .parse::<u64>()
-                .map_err(|err| ConfigError::InvalidValue {
-                    key,
-                    reason: format!("expected positive integer: {err}"),
-                })?;
-            if parsed == 0 {
-                return Err(ConfigError::InvalidValue {
-                    key,
-                    reason: "must be greater than 0".to_owned(),
-                });
-            }
-            Ok(parsed)
-        }
+        Some(raw) => parse_positive_u64_value(&raw, key),
     }
+}
+
+fn parse_positive_u64_with_legacy_or_default<F>(
+    lookup: &F,
+    primary: &'static str,
+    legacy: &'static str,
+    default: u64,
+) -> Result<u64, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = optional_non_empty(lookup, primary) {
+        return parse_positive_u64_value(&raw, primary);
+    }
+    if let Some(raw) = optional_non_empty(lookup, legacy) {
+        return parse_positive_u64_value(&raw, legacy);
+    }
+    Ok(default)
 }
 
 fn parse_u32_or_default<F>(lookup: &F, key: &'static str, default: u32) -> Result<u32, ConfigError>
@@ -353,7 +382,7 @@ where
             .ok_or(ConfigError::MissingEnv("POSTGRES_PASSWORD"))?;
         let host = non_empty_or_default(lookup, "POSTGRES_HOST", "127.0.0.1");
         let port = parse_u16_or_default(lookup, "POSTGRES_PORT", 5432)?;
-        let db = non_empty_or_default(lookup, "POSTGRES_DB", "sallavi_memory");
+        let db = non_empty_or_default(lookup, "POSTGRES_DB", "pallavi_memory");
         format!("postgres://{user}:{password}@{host}:{port}/{db}")
     };
 
@@ -412,7 +441,7 @@ where
         parse_bool_or_default(lookup, "INIT_QDRANT_COLLECTION_ON_STARTUP", false)?;
 
     let collection_name =
-        non_empty_or_default(lookup, "QDRANT_COLLECTION_NAME", "sallavi_memories");
+        non_empty_or_default(lookup, "QDRANT_COLLECTION_NAME", "pallavi_memories");
     validate_collection_name(&collection_name).map_err(|err| ConfigError::InvalidValue {
         key: "QDRANT_COLLECTION_NAME",
         reason: err.to_string(),
@@ -462,8 +491,12 @@ where
     }
 
     let timeout_secs = parse_positive_u64_or_default(lookup, "AI_WORKER_TIMEOUT_SECS", 15)?;
-    let extraction_timeout_secs =
-        parse_positive_u64_or_default(lookup, "SALLAVI_EXTRACTION_TIMEOUT_SECS", 35)?;
+    let extraction_timeout_secs = parse_positive_u64_with_legacy_or_default(
+        lookup,
+        "PALLAVI_EXTRACTION_TIMEOUT_SECS",
+        "SALLAVI_EXTRACTION_TIMEOUT_SECS",
+        35,
+    )?;
     let internal_token =
         optional_non_empty(lookup, "AI_WORKER_INTERNAL_TOKEN").map(RedactedString::new);
 
@@ -508,7 +541,7 @@ mod tests {
         let cfg = AppConfig::from_lookup(map_lookup(&[
             (
                 "DATABASE_URL",
-                "postgres://sallavi:super_secret_pw@127.0.0.1:5432/sallavi_memory",
+                "postgres://pallavi:super_secret_pw@127.0.0.1:5432/pallavi_memory",
             ),
             ("QDRANT_API_KEY", "qdrant-secret-token"),
         ]))
@@ -528,7 +561,7 @@ mod tests {
         let err = AppConfig::from_lookup(map_lookup(&[
             (
                 "DATABASE_URL",
-                "postgres://sallavi:pw@127.0.0.1:5432/sallavi_memory",
+                "postgres://pallavi:pw@127.0.0.1:5432/pallavi_memory",
             ),
             ("CORS_ALLOWED_ORIGINS", "*"),
         ]))
@@ -552,10 +585,10 @@ mod tests {
     #[test]
     fn fails_closed_in_production_without_internal_token() {
         let err = AppConfig::from_lookup(map_lookup(&[
-            ("SALLAVI_ENV", "production"),
+            ("PALLAVI_ENV", "production"),
             (
                 "DATABASE_URL",
-                "postgres://sallavi:pw@127.0.0.1:5432/sallavi_memory",
+                "postgres://pallavi:pw@127.0.0.1:5432/pallavi_memory",
             ),
         ]))
         .unwrap_err();
@@ -565,13 +598,25 @@ mod tests {
         ));
 
         let ok = AppConfig::from_lookup(map_lookup(&[
-            ("SALLAVI_ENV", "production"),
+            ("PALLAVI_ENV", "production"),
             (
                 "DATABASE_URL",
-                "postgres://sallavi:pw@127.0.0.1:5432/sallavi_memory",
+                "postgres://pallavi:pw@127.0.0.1:5432/pallavi_memory",
             ),
             ("AI_WORKER_INTERNAL_TOKEN", "prod-shared-secret-token-value"),
         ]));
         assert!(ok.is_ok());
+
+        // Primary PALLAVI_ENV takes precedence over legacy SALLAVI_ENV alias.
+        let precedence = AppConfig::from_lookup(map_lookup(&[
+            ("PALLAVI_ENV", "development"),
+            ("SALLAVI_ENV", "production"),
+            (
+                "DATABASE_URL",
+                "postgres://pallavi:pw@127.0.0.1:5432/pallavi_memory",
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(precedence.environment, Environment::Development);
     }
 }

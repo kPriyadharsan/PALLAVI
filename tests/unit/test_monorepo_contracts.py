@@ -1,4 +1,4 @@
-"""Cross-cutting monorepo contract and hygiene checks for SALLAVI Milestone 01."""
+"""Cross-cutting monorepo contract and hygiene checks for PALLAVI Milestone 01–02.2."""
 
 from pathlib import Path
 
@@ -35,11 +35,11 @@ def test_env_example_contains_essential_configuration() -> None:
         "QDRANT_DENSE_VECTOR_SIZE=1024",
         "AI_WORKER_HOST=",
         "AI_WORKER_PORT=",
-        "SALLAVI_EXTRACTION_PROVIDER=",
-        "SALLAVI_EXTRACTION_BASE_URL=",
-        "SALLAVI_EXTRACTION_API_KEY=",
-        "SALLAVI_EXTRACTION_MODEL=",
-        "SALLAVI_EXTRACTION_TIMEOUT_SECS=",
+        "PALLAVI_EXTRACTION_PROVIDER=",
+        "PALLAVI_EXTRACTION_BASE_URL=",
+        "PALLAVI_EXTRACTION_API_KEY=",
+        "PALLAVI_EXTRACTION_MODEL=",
+        "PALLAVI_EXTRACTION_TIMEOUT_SECS=",
         "INGESTION_MAX_DOCUMENT_BYTES=",
         "AI_EMBEDDING_MODEL=BAAI/bge-m3",
     ]

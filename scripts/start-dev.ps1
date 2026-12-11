@@ -1,4 +1,4 @@
-# SALLAVI - Start Local Development Services (Windows PowerShell)
+# PALLAVI - Start Local Development Services (Windows PowerShell)
 param(
     [switch]$SkipInfra,
     [switch]$SkipWorker,
@@ -54,7 +54,7 @@ function Wait-HttpHealthy {
     return $false
 }
 
-Write-Host "=== SALLAVI Local Service Launcher ==="
+Write-Host "=== PALLAVI Local Service Launcher ==="
 
 if (-not (Test-Path ".env")) {
     Write-Error ".env is missing. Run .\scripts\setup-dev.ps1 first to create .env without overwriting existing config."
@@ -95,7 +95,7 @@ if (-not $SkipWorker) {
         $workerOut = Join-Path $logDir "ai-worker.stdout.log"
         $workerErr = Join-Path $logDir "ai-worker.stderr.log"
         $workerProc = Start-Process -FilePath ".\.venv\Scripts\python.exe" `
-            -ArgumentList "-m", "uvicorn", "sallavi_ai_worker.main:app", "--app-dir", "apps/ai-worker/src", "--host", $workerHost, "--port", "$workerPort" `
+            -ArgumentList "-m", "uvicorn", "pallavi_ai_worker.main:app", "--app-dir", "apps/ai-worker/src", "--host", $workerHost, "--port", "$workerPort" `
             -WorkingDirectory (Get-Location) `
             -RedirectStandardOutput $workerOut `
             -RedirectStandardError $workerErr `
@@ -121,7 +121,7 @@ if (-not $SkipApi) {
         $apiOut = Join-Path $logDir "api.stdout.log"
         $apiErr = Join-Path $logDir "api.stderr.log"
         $apiProc = Start-Process -FilePath "cargo" `
-            -ArgumentList "run", "-p", "sallavi-api" `
+            -ArgumentList "run", "-p", "pallavi-api" `
             -WorkingDirectory (Get-Location) `
             -RedirectStandardOutput $apiOut `
             -RedirectStandardError $apiErr `

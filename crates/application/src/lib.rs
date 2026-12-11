@@ -1,4 +1,4 @@
-//! Application layer for SALLAVI.
+//! Application layer for PALLAVI.
 //!
 //! Defines repository traits, vector storage ports, embedding/extraction contracts,
 //! transactional outbox interfaces, and application-level use cases.

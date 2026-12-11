@@ -1,4 +1,4 @@
-# SALLAVI - Local Development Bootstrap Script (Windows PowerShell)
+# PALLAVI - Local Development Bootstrap Script (Windows PowerShell)
 param(
     [switch]$SkipPython
 )
@@ -57,7 +57,7 @@ function Set-EnvValueIfEmpty {
     return $updated
 }
 
-Write-Host "=== SALLAVI Windows Local Setup ==="
+Write-Host "=== PALLAVI Windows Local Setup ==="
 
 # 1. Check whether Docker CLI is installed
 Write-Host "[1/6] Checking Docker CLI..."
@@ -82,15 +82,15 @@ if (-not (Test-Path ".env")) {
     Copy-Item ".env.example" ".env"
     $generatedPgPass = Set-EnvValueIfEmpty -FilePath ".env" -Key "POSTGRES_PASSWORD" -NewValue (New-RandomHexToken -ByteCount 20)
     $generatedToken = Set-EnvValueIfEmpty -FilePath ".env" -Key "AI_WORKER_INTERNAL_TOKEN" -NewValue (New-RandomHexToken -ByteCount 24)
-    Write-Host "[SALLAVI] Created .env from .env.example (existing files are never overwritten)."
+    Write-Host "[PALLAVI] Created .env from .env.example (existing files are never overwritten)."
     if ($generatedPgPass) {
-        Write-Host "[SALLAVI] Generated a random local POSTGRES_PASSWORD in .env."
+        Write-Host "[PALLAVI] Generated a random local POSTGRES_PASSWORD in .env."
     }
     if ($generatedToken) {
-        Write-Host "[SALLAVI] Generated a random local AI_WORKER_INTERNAL_TOKEN in .env."
+        Write-Host "[PALLAVI] Generated a random local AI_WORKER_INTERNAL_TOKEN in .env."
     }
 } else {
-    Write-Host "[SALLAVI] Existing .env found (leaving it untouched)."
+    Write-Host "[PALLAVI] Existing .env found (leaving it untouched)."
 }
 
 # Validate required credentials without printing any secret values
@@ -99,9 +99,9 @@ if ([string]::IsNullOrWhiteSpace($pgPassword)) {
     Write-Error "POSTGRES_PASSWORD in .env is empty. Set a strong password in .env before starting PostgreSQL."
 }
 
-Write-Host "[SALLAVI] Configuration notes:"
+Write-Host "[PALLAVI] Configuration notes:"
 Write-Host "  - Required: POSTGRES_PASSWORD, POSTGRES_USER, POSTGRES_DB (already set in .env)."
-Write-Host "  - Optional: SALLAVI_EXTRACTION_PROVIDER/BASE_URL/API_KEY/MODEL (only needed for /api/v1/memories/ingest)."
+Write-Host "  - Optional: PALLAVI_EXTRACTION_PROVIDER/BASE_URL/API_KEY/MODEL (only needed for /api/v1/memories/ingest)."
 Write-Host "  - Security: Rust API has no public client auth yet; keep API_HOST=127.0.0.1 locally."
 
 # 4. Validate Docker Compose configuration
@@ -124,10 +124,10 @@ docker compose ps
 if (-not $SkipPython) {
     if (Get-Command python -ErrorAction SilentlyContinue) {
         if (-not (Test-Path ".venv")) {
-            Write-Host "[SALLAVI] Creating Python virtual environment at .venv..."
+            Write-Host "[PALLAVI] Creating Python virtual environment at .venv..."
             python -m venv .venv
         }
-        Write-Host "[SALLAVI] Installing Python AI worker (dev extras) into .venv..."
+        Write-Host "[PALLAVI] Installing Python AI worker (dev extras) into .venv..."
         & .\.venv\Scripts\python.exe -m pip install --upgrade pip
         & .\.venv\Scripts\python.exe -m pip install -e ".\apps\ai-worker[dev]"
     } else {
@@ -135,4 +135,4 @@ if (-not $SkipPython) {
     }
 }
 
-Write-Host "[SALLAVI] Local infrastructure is ready."
+Write-Host "[PALLAVI] Local infrastructure is ready."

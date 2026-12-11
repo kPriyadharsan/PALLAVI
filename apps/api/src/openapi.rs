@@ -13,13 +13,13 @@ use crate::routes::memories::{
     MemoryListHttpResponse,
 };
 
-/// `OpenAPI` 3.1 specification for the SALLAVI HTTP API.
+/// `OpenAPI` 3.1 specification for the PALLAVI HTTP API.
 #[derive(OpenApi)]
 #[openapi(
     info(
-        title = "SALLAVI Core API",
+        title = "PALLAVI Core API",
         version = "0.1.0",
-        description = "SALLAVI Personal AI Agent infrastructure API — Milestone 02 Memory Ingestion",
+        description = "PALLAVI Personal AI Agent infrastructure API — Milestone 02 Memory Ingestion",
         license(name = "MIT OR Apache-2.0")
     ),
     tags(

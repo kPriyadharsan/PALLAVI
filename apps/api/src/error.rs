@@ -1,8 +1,8 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use sallavi_application::ApplicationError;
-use sallavi_domain::DomainError;
+use pallavi_application::ApplicationError;
+use pallavi_domain::DomainError;
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -13,7 +13,7 @@ pub struct ErrorDetail {
     pub message: String,
 }
 
-/// Top-level JSON error envelope returned by the SALLAVI API.
+/// Top-level JSON error envelope returned by the PALLAVI API.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct ErrorResponse {
     pub error: ErrorDetail,

@@ -1,6 +1,6 @@
 [package]
-name = "sallavi-infrastructure"
-description = "PostgreSQL, Qdrant, configuration, telemetry, and external service adapters for SALLAVI"
+name = "pallavi-infrastructure"
+description = "PostgreSQL, Qdrant, configuration, telemetry, and external service adapters for PALLAVI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,8 +14,8 @@ chrono.workspace = true
 dotenvy.workspace = true
 qdrant-client.workspace = true
 reqwest.workspace = true
-sallavi-application.workspace = true
-sallavi-domain.workspace = true
+pallavi-application.workspace = true
+pallavi-domain.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

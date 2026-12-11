@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 
-from sallavi_ai_worker.schemas.common import ModelLoadState
+from pallavi_ai_worker.schemas.common import ModelLoadState
 
 
 class ModelNotInitializedError(RuntimeError):

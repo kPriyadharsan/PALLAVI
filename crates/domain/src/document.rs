@@ -210,7 +210,7 @@ mod tests {
         let doc = ValidatedDocument::from_bytes(
             "notes.md",
             Some("text/markdown"),
-            b"# SALLAVI\nUser builds SALLAVI in Rust.".to_vec(),
+            b"# PALLAVI\nUser builds PALLAVI in Rust.".to_vec(),
             DEFAULT_MAX_DOCUMENT_BYTES,
         )
         .unwrap();

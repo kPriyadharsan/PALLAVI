@@ -4,7 +4,7 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
-use sallavi_domain::{
+use pallavi_domain::{
     DomainError, MemoryCandidate, MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType,
     NewMemoryCandidate, NewMemoryRecord, NewMemorySource, OutboxEvent, OutboxEventId, SourceKind,
     ValidatedDocument, deduplicate_candidates, sha256_hex,
@@ -502,7 +502,7 @@ struct PreparedIngestionSource {
 
 fn validate_and_deduplicate_candidates(
     raw_candidates: Vec<crate::ports::ExtractionCandidateDto>,
-) -> Result<sallavi_domain::DeduplicatedBatch, ApplicationError> {
+) -> Result<pallavi_domain::DeduplicatedBatch, ApplicationError> {
     let mut validated = Vec::with_capacity(raw_candidates.len());
     for raw in raw_candidates {
         let memory_type = MemoryType::from_str(&raw.memory_type)?;
@@ -690,7 +690,7 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use sallavi_domain::{DEFAULT_MAX_DOCUMENT_BYTES, OutboxEventType};
+    use pallavi_domain::{DEFAULT_MAX_DOCUMENT_BYTES, OutboxEventType};
     use serde_json::json;
 
     use super::*;
@@ -933,15 +933,15 @@ mod tests {
                     extracted_text_hash: None,
                     candidates: vec![
                         ExtractionCandidateDto {
-                            content: "User is learning Rust for SALLAVI.".to_owned(),
+                            content: "User is learning Rust for PALLAVI.".to_owned(),
                             memory_type: "preference".to_owned(),
                             importance: 0.9,
                             confidence: 0.95,
-                            entities: vec!["Rust".to_owned(), "SALLAVI".to_owned()],
+                            entities: vec!["Rust".to_owned(), "PALLAVI".to_owned()],
                             tags: vec!["programming".to_owned()],
                         },
                         ExtractionCandidateDto {
-                            content: "user is learning rust for sallavi.".to_owned(),
+                            content: "user is learning rust for pallavi.".to_owned(),
                             memory_type: "preference".to_owned(),
                             importance: 0.8,
                             confidence: 0.85,
@@ -949,7 +949,7 @@ mod tests {
                             tags: vec![],
                         },
                         ExtractionCandidateDto {
-                            content: "PostgreSQL is SALLAVI's authoritative memory store."
+                            content: "PostgreSQL is PALLAVI's authoritative memory store."
                                 .to_owned(),
                             memory_type: "fact".to_owned(),
                             importance: 0.92,
@@ -1054,7 +1054,7 @@ mod tests {
         let created = register
             .execute(RegisterMemoryInput {
                 memory_type: MemoryType::Fact,
-                content: "SALLAVI uses PostgreSQL as authoritative store.".to_owned(),
+                content: "PALLAVI uses PostgreSQL as authoritative store.".to_owned(),
                 source: "architecture_spec".to_owned(),
                 source_id: None,
                 importance: 0.9,
@@ -1074,7 +1074,7 @@ mod tests {
         let store = Arc::new(InMemoryVectorStore::default());
         let use_case = EnsureVectorCollectionUseCase::new(store);
         let spec = VectorCollectionSpec {
-            collection_name: "sallavi_memories".to_owned(),
+            collection_name: "pallavi_memories".to_owned(),
             dense_vector_name: "dense".to_owned(),
             dense_dimension: 1024,
             distance: VectorDistanceMetric::Cosine,
@@ -1099,7 +1099,7 @@ mod tests {
         let result = use_case
             .execute(IngestMemoryInput {
                 content: Some(
-                    "I am learning Rust for SALLAVI and storing data in PostgreSQL.".to_owned(),
+                    "I am learning Rust for PALLAVI and storing data in PostgreSQL.".to_owned(),
                 ),
                 document: None,
                 source_type: SourceKind::Manual,

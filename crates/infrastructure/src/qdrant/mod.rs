@@ -2,6 +2,12 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use pallavi_application::{
+    ApplicationError, DependencyCheckResult, DependencyHealthState, DependencyProbe,
+    VectorCollectionSpec, VectorDistanceMetric, VectorSearchHit, VectorSearchQuery, VectorStore,
+    VectorUpsertPoint,
+};
+use pallavi_domain::MemoryId;
 use qdrant_client::Payload;
 use qdrant_client::Qdrant;
 use qdrant_client::qdrant::point_id::PointIdOptions;
@@ -11,12 +17,6 @@ use qdrant_client::qdrant::{
     SparseIndexConfigBuilder, SparseVectorParamsBuilder, SparseVectorsConfigBuilder,
     UpsertPointsBuilder, Vector, VectorInput, VectorParamsBuilder, VectorsConfigBuilder,
 };
-use sallavi_application::{
-    ApplicationError, DependencyCheckResult, DependencyHealthState, DependencyProbe,
-    VectorCollectionSpec, VectorDistanceMetric, VectorSearchHit, VectorSearchQuery, VectorStore,
-    VectorUpsertPoint,
-};
-use sallavi_domain::MemoryId;
 use serde_json::Value;
 use uuid::Uuid;
 

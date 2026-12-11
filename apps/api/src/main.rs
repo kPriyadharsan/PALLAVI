@@ -1,31 +1,31 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use sallavi_application::{
+use pallavi_application::{
     CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase, DependencyProbe,
     EnsureVectorCollectionUseCase, GetIngestionHealthUseCase, GetMemoryUseCase,
     IngestMemoryUseCase, ListMemoriesUseCase,
 };
-use sallavi_infrastructure::{
+use pallavi_infrastructure::{
     AppConfig, HttpAiWorkerClient, PgHealthProbe, PgIdempotencyStore, PgMemoryRepository,
     PgTransactionalMemoryStore, QdrantHealthProbe, QdrantVectorStore, connect_pool,
     connect_pool_lazy, init_tracing, run_migrations,
 };
 use tokio::net::TcpListener;
 
-use sallavi_api::build_router;
-use sallavi_api::state::{AppState, MemoryServices};
+use pallavi_api::build_router;
+use pallavi_api::state::{AppState, MemoryServices};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = AppConfig::from_env().context("failed loading SALLAVI configuration")?;
+    let config = AppConfig::from_env().context("failed loading PALLAVI configuration")?;
     init_tracing(config.log_format);
 
     tracing::info!(
         environment = ?config.environment,
         host = %config.server.host,
         port = config.server.port,
-        "starting SALLAVI API server"
+        "starting PALLAVI API server"
     );
 
     let pg_pool = if config.database.run_migrations_on_startup {
@@ -104,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
         address = %bind_addr,
         swagger_ui = "/swagger-ui",
         openapi_json = "/api/v1/openapi.json",
-        "SALLAVI API listening"
+        "PALLAVI API listening"
     );
 
     axum::serve(listener, router)
@@ -112,7 +112,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("HTTP server terminated with error")?;
 
-    tracing::info!("SALLAVI API shutdown complete");
+    tracing::info!("PALLAVI API shutdown complete");
     Ok(())
 }
 

@@ -1,12 +1,12 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::{Client, StatusCode};
-use sallavi_application::{
+use pallavi_application::{
     ApplicationError, EmbeddingBatchResult, EmbeddingInput, EmbeddingProvider, ExtractionHealth,
     ExtractionProvider, ExtractionRequest, ExtractionResponse,
 };
-use sallavi_domain::DomainError;
+use pallavi_domain::DomainError;
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AiWorkerConfig;

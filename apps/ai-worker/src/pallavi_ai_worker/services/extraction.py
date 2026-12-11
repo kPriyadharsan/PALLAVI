@@ -1,4 +1,4 @@
-"""Memory extraction service and provider abstractions for SALLAVI AI Worker."""
+"""Memory extraction service and provider abstractions for PALLAVI AI Worker."""
 
 import hashlib
 import json
@@ -9,19 +9,19 @@ from typing import Any
 import httpx
 from pydantic import BaseModel, ValidationError
 
-from sallavi_ai_worker.config import WorkerSettings
-from sallavi_ai_worker.schemas.common import ModelLoadState
-from sallavi_ai_worker.schemas.extraction import (
+from pallavi_ai_worker.config import WorkerSettings
+from pallavi_ai_worker.schemas.common import ModelLoadState
+from pallavi_ai_worker.schemas.extraction import (
     ExtractedMemoryCandidate,
     ExtractionHealthResponse,
     ExtractMemoriesRequest,
     ExtractMemoriesResponse,
 )
-from sallavi_ai_worker.services.base import LazyModelService, ModelNotInitializedError
-from sallavi_ai_worker.services.documents import DocumentTextExtractor, UnsupportedDocumentError
-from sallavi_ai_worker.services.prompts import PromptLoader
+from pallavi_ai_worker.services.base import LazyModelService, ModelNotInitializedError
+from pallavi_ai_worker.services.documents import DocumentTextExtractor, UnsupportedDocumentError
+from pallavi_ai_worker.services.prompts import PromptLoader
 
-logger = logging.getLogger("sallavi_ai_worker.extraction")
+logger = logging.getLogger("pallavi_ai_worker.extraction")
 
 
 class ExtractionNotConfiguredError(ModelNotInitializedError):
@@ -337,8 +337,8 @@ class MemoryExtractionService(LazyModelService):
             if provider_name in {"openai_compatible", "openai", "ollama", "vllm", "local"}:
                 if not settings.extraction_base_url or not settings.extraction_model:
                     logger.warning(
-                        "Extraction provider '%s' missing SALLAVI_EXTRACTION_BASE_URL or "
-                        "SALLAVI_EXTRACTION_MODEL",
+                        "Extraction provider '%s' missing PALLAVI_EXTRACTION_BASE_URL or "
+                        "PALLAVI_EXTRACTION_MODEL",
                         provider_name,
                     )
                 else:
@@ -355,7 +355,7 @@ class MemoryExtractionService(LazyModelService):
                         timeout_secs=settings.extraction_timeout_secs,
                     )
             else:
-                logger.warning("Unsupported SALLAVI_EXTRACTION_PROVIDER '%s'", provider_name)
+                logger.warning("Unsupported PALLAVI_EXTRACTION_PROVIDER '%s'", provider_name)
 
         return cls(
             model_name=settings.extraction_model or "unconfigured",
@@ -369,8 +369,8 @@ class MemoryExtractionService(LazyModelService):
     def load(self) -> None:
         if self._provider is None:
             raise ExtractionNotConfiguredError(
-                "Extraction provider is not configured. Set SALLAVI_EXTRACTION_PROVIDER, "
-                "SALLAVI_EXTRACTION_BASE_URL, and SALLAVI_EXTRACTION_MODEL."
+                "Extraction provider is not configured. Set PALLAVI_EXTRACTION_PROVIDER, "
+                "PALLAVI_EXTRACTION_BASE_URL, and PALLAVI_EXTRACTION_MODEL."
             )
         if self._prompt_loader is not None and self._loaded_prompt_text is None:
             loaded = self._prompt_loader.load_extraction_prompt(self._prompt_version)
@@ -432,8 +432,8 @@ class MemoryExtractionService(LazyModelService):
                 model=None,
                 prompt_version=self._prompt_version,
                 detail=(
-                    "extraction provider not configured; set SALLAVI_EXTRACTION_PROVIDER, "
-                    "SALLAVI_EXTRACTION_BASE_URL, and SALLAVI_EXTRACTION_MODEL"
+                    "extraction provider not configured; set PALLAVI_EXTRACTION_PROVIDER, "
+                    "PALLAVI_EXTRACTION_BASE_URL, and PALLAVI_EXTRACTION_MODEL"
                 ),
             )
 

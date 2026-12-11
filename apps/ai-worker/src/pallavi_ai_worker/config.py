@@ -1,4 +1,4 @@
-"""Environment-based configuration for the SALLAVI Python AI worker."""
+"""Environment-based configuration for the PALLAVI Python AI worker."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -30,9 +30,13 @@ class WorkerSettings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        populate_by_name=True,
     )
 
-    sallavi_env: str = Field(default="development", alias="SALLAVI_ENV")
+    # Primary PALLAVI_* names take precedence; SALLAVI_* aliases remain for migration.
+    pallavi_env: str = Field(
+        default="development", validation_alias=AliasChoices("PALLAVI_ENV", "SALLAVI_ENV")
+    )
     host: str = Field(default="127.0.0.1", alias="AI_WORKER_HOST")
     port: int = Field(default=8090, ge=1, le=65535, alias="AI_WORKER_PORT")
     log_level: str = Field(default="INFO", alias="AI_WORKER_LOG_LEVEL")
@@ -48,29 +52,49 @@ class WorkerSettings(BaseSettings):
     dense_embedding_dimension: int = Field(default=1024, ge=1, alias="QDRANT_DENSE_VECTOR_SIZE")
 
     # Milestone 02/02.1 Extraction Engine Configuration
-    extraction_provider: str | None = Field(default=None, alias="SALLAVI_EXTRACTION_PROVIDER")
-    extraction_base_url: str | None = Field(default=None, alias="SALLAVI_EXTRACTION_BASE_URL")
+    extraction_provider: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("PALLAVI_EXTRACTION_PROVIDER", "SALLAVI_EXTRACTION_PROVIDER"),
+    )
+    extraction_base_url: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("PALLAVI_EXTRACTION_BASE_URL", "SALLAVI_EXTRACTION_BASE_URL"),
+    )
     extraction_api_key: SecretStr | None = Field(
-        default=None, alias="SALLAVI_EXTRACTION_API_KEY"
+        default=None,
+        validation_alias=AliasChoices("PALLAVI_EXTRACTION_API_KEY", "SALLAVI_EXTRACTION_API_KEY"),
     )
     extraction_model: str | None = Field(
         default=None,
-        validation_alias=AliasChoices("SALLAVI_EXTRACTION_MODEL", "AI_EXTRACTION_MODEL"),
+        validation_alias=AliasChoices(
+            "PALLAVI_EXTRACTION_MODEL", "SALLAVI_EXTRACTION_MODEL", "AI_EXTRACTION_MODEL"
+        ),
     )
     extraction_timeout_secs: float = Field(
-        default=30.0, gt=0.0, le=300.0, alias="SALLAVI_EXTRACTION_TIMEOUT_SECS"
+        default=30.0,
+        gt=0.0,
+        le=300.0,
+        validation_alias=AliasChoices(
+            "PALLAVI_EXTRACTION_TIMEOUT_SECS", "SALLAVI_EXTRACTION_TIMEOUT_SECS"
+        ),
     )
     extraction_prompt_version: str = Field(
-        default="v2", alias="SALLAVI_EXTRACTION_PROMPT_VERSION"
+        default="v2",
+        validation_alias=AliasChoices(
+            "PALLAVI_EXTRACTION_PROMPT_VERSION", "SALLAVI_EXTRACTION_PROMPT_VERSION"
+        ),
     )
-    prompts_dir: str = Field(default_factory=_default_prompts_dir, alias="SALLAVI_PROMPTS_DIR")
+    prompts_dir: str = Field(
+        default_factory=_default_prompts_dir,
+        validation_alias=AliasChoices("PALLAVI_PROMPTS_DIR", "SALLAVI_PROMPTS_DIR"),
+    )
     max_document_bytes: int = Field(
         default=2 * 1024 * 1024, ge=1, alias="INGESTION_MAX_DOCUMENT_BYTES"
     )
 
     def is_local_dev(self) -> bool:
         """Returns True only in local development environments."""
-        return self.sallavi_env.strip().lower() in _LOCAL_ENVS
+        return self.pallavi_env.strip().lower() in _LOCAL_ENVS
 
     @field_validator("cors_allowed_origins")
     @classmethod
@@ -103,7 +127,7 @@ class WorkerSettings(BaseSettings):
             return None
         cleaned = value.strip().rstrip("/")
         if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
-            raise ValueError("SALLAVI_EXTRACTION_BASE_URL must start with http:// or https://")
+            raise ValueError("PALLAVI_EXTRACTION_BASE_URL must start with http:// or https://")
         return cleaned
 
     @model_validator(mode="after")

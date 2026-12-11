@@ -7,9 +7,9 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use sallavi_api::build_router;
-use sallavi_api::state::{AppState, MemoryServices};
-use sallavi_application::{
+use pallavi_api::build_router;
+use pallavi_api::state::{AppState, MemoryServices};
+use pallavi_application::{
     ApplicationError, CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase,
     DependencyCheckResult, DependencyHealthState, DependencyProbe, ExtractionCandidateDto,
     ExtractionHealth, ExtractionProvider, ExtractionRequest, ExtractionResponse,
@@ -17,11 +17,11 @@ use sallavi_application::{
     IdempotencyLease, IdempotencyStore, IngestMemoryUseCase, ListMemoriesQuery,
     ListMemoriesUseCase, MemoryPage, MemoryRepository, TransactionalMemoryStore,
 };
-use sallavi_domain::{
+use pallavi_domain::{
     DEFAULT_MAX_DOCUMENT_BYTES, MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType,
     NewMemoryRecord, OutboxEvent, OutboxEventType,
 };
-use sallavi_infrastructure::CorsConfig;
+use pallavi_infrastructure::CorsConfig;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -451,15 +451,15 @@ fn deterministic_extraction_response() -> ExtractionResponse {
         extracted_text_hash: None,
         candidates: vec![
             ExtractionCandidateDto {
-                content: "User is learning Rust for SALLAVI.".to_owned(),
+                content: "User is learning Rust for PALLAVI.".to_owned(),
                 memory_type: "preference".to_owned(),
                 importance: 0.9,
                 confidence: 0.95,
-                entities: vec!["Rust".to_owned(), "SALLAVI".to_owned()],
+                entities: vec!["Rust".to_owned(), "PALLAVI".to_owned()],
                 tags: vec!["programming".to_owned(), "project".to_owned()],
             },
             ExtractionCandidateDto {
-                content: "User is learning   Rust for SALLAVI.".to_owned(),
+                content: "User is learning   Rust for PALLAVI.".to_owned(),
                 memory_type: "preference".to_owned(),
                 importance: 0.7,
                 confidence: 0.8,
@@ -467,7 +467,7 @@ fn deterministic_extraction_response() -> ExtractionResponse {
                 tags: vec![],
             },
             ExtractionCandidateDto {
-                content: "SALLAVI uses PostgreSQL for authoritative persistence.".to_owned(),
+                content: "PALLAVI uses PostgreSQL for authoritative persistence.".to_owned(),
                 memory_type: "fact".to_owned(),
                 importance: 0.92,
                 confidence: 0.98,
@@ -560,7 +560,7 @@ async fn manual_create_get_list_and_delete_workflow() {
             "/api/v1/memories",
             &json!({
                 "memory_type": "preference",
-                "content": "User prefers Rust for SALLAVI core services.",
+                "content": "User prefers Rust for PALLAVI core services.",
                 "source_type": "manual",
                 "source_title": "Core preference",
                 "importance": 0.9,
@@ -650,7 +650,7 @@ async fn ingest_memories_extracts_deduplicates_and_persists_with_source() {
             Method::POST,
             "/api/v1/memories/ingest",
             &json!({
-                "content": "I am learning Rust and want to use it in SALLAVI.",
+                "content": "I am learning Rust and want to use it in PALLAVI.",
                 "source_type": "manual",
                 "source_title": "Rust learning goals"
             }),
@@ -678,7 +678,7 @@ async fn ingest_memories_extracts_deduplicates_and_persists_with_source() {
 async fn repeated_idempotency_key_returns_cached_result_without_duplicates() {
     let (app, store) = build_app(ExtractorBehavior::Deterministic);
     let payload = json!({
-        "content": "I am learning Rust for SALLAVI.",
+        "content": "I am learning Rust for PALLAVI.",
         "source_type": "manual",
         "source_title": "Note"
     });
@@ -845,7 +845,7 @@ async fn ingest_markdown_document_and_reject_path_traversal() {
                 "document": {
                     "filename": "notes.md",
                     "content_type": "text/markdown",
-                    "content_text": "# Goals\nSALLAVI uses Rust."
+                    "content_text": "# Goals\nPALLAVI uses Rust."
                 }
             }),
         ))

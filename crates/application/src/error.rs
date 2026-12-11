@@ -1,4 +1,4 @@
-use sallavi_domain::DomainError;
+use pallavi_domain::DomainError;
 use thiserror::Error;
 
 /// Application-layer error abstraction decoupling use cases from concrete adapters.

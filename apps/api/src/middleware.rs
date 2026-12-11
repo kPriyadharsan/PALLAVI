@@ -3,7 +3,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
-use sallavi_infrastructure::{ConfigError, CorsConfig};
+use pallavi_infrastructure::{ConfigError, CorsConfig};
 use tower_http::cors::CorsLayer;
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::timeout::TimeoutLayer;

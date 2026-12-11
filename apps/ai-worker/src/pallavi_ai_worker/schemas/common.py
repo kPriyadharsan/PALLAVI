@@ -26,7 +26,7 @@ class LivenessResponse(BaseModel):
     """Response payload for GET /api/v1/health/live."""
 
     status: ServiceHealthState = ServiceHealthState.OK
-    service: str = "sallavi-ai-worker"
+    service: str = "pallavi-ai-worker"
     version: str
     timestamp: datetime
 
@@ -35,7 +35,7 @@ class ReadinessResponse(BaseModel):
     """Response payload for GET /api/v1/health/ready."""
 
     status: ServiceHealthState
-    service: str = "sallavi-ai-worker"
+    service: str = "pallavi-ai-worker"
     version: str
     lazy_load_models: bool
     models: dict[str, ModelLoadState] = Field(default_factory=dict)

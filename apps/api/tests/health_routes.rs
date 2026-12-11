@@ -4,12 +4,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode, header};
-use sallavi_api::build_router;
-use sallavi_api::state::AppState;
-use sallavi_application::{
+use pallavi_api::build_router;
+use pallavi_api::state::AppState;
+use pallavi_application::{
     CheckReadinessUseCase, DependencyCheckResult, DependencyHealthState, DependencyProbe,
 };
-use sallavi_infrastructure::CorsConfig;
+use pallavi_infrastructure::CorsConfig;
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -96,7 +96,7 @@ async fn health_live_returns_ok_and_request_id() {
 
     let json = response_json(response).await;
     assert_eq!(json["status"], "ok");
-    assert_eq!(json["service"], "sallavi-api");
+    assert_eq!(json["service"], "pallavi-api");
 }
 
 #[tokio::test]
@@ -161,7 +161,7 @@ async fn openapi_spec_and_swagger_ui_are_served() {
 
     assert_eq!(spec_res.status(), StatusCode::OK);
     let spec_json = response_json(spec_res).await;
-    assert_eq!(spec_json["info"]["title"], "SALLAVI Core API");
+    assert_eq!(spec_json["info"]["title"], "PALLAVI Core API");
     assert!(spec_json["paths"]["/api/v1/health/live"].is_object());
     assert!(spec_json["paths"]["/api/v1/health/ready"].is_object());
 

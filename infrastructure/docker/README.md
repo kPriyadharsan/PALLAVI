@@ -4,8 +4,8 @@ Local development infrastructure is orchestrated via root [`docker-compose.yml`]
 
 ## Services
 
-- **PostgreSQL (`postgres:17.5-alpine`)**: Authoritative structured memory database with persistent volume `sallavi_postgres_data`.
-- **Qdrant (`qdrant/qdrant:v1.16.3`)**: Vector storage and hybrid dense + sparse similarity engine with persistent volume `sallavi_qdrant_data`.
+- **PostgreSQL (`postgres:17.5-alpine`)**: Authoritative structured memory database (`pallavi-postgres`) with Compose volume `postgres_data` mapped to preserved physical storage (`sallavi_postgres_data` for upgraded installs).
+- **Qdrant (`qdrant/qdrant:v1.16.3`)**: Vector storage and hybrid dense + sparse similarity engine (`pallavi-qdrant`) with Compose volume `qdrant_data` mapped to preserved physical storage (`sallavi_qdrant_data` for upgraded installs).
 
 ## Design Choices
 

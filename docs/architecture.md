@@ -1,8 +1,8 @@
-# SALLAVI System Architecture (Milestones 01–02.2)
+# PALLAVI System Architecture (Milestones 01–02.2)
 
 ## Vision & Principles
 
-**SALLAVI** is a modular, local-first Personal AI Agent infrastructure designed for long-term persistent memory, hybrid RAG, MCP integration, Skills, Harness governance, and autonomous task execution.
+**PALLAVI** is a modular, local-first Personal AI Agent infrastructure designed for long-term persistent memory, hybrid RAG, MCP integration, Skills, Harness governance, and autonomous task execution.
 
 1. **Rust First-Class Core**: All HTTP APIs, domain validation, ingestion orchestration, transactional persistence, outbox event generation, and operational policies run in Rust (Edition 2024).
 2. **Python AI Inference Worker**: `apps/ai-worker` (Python 3.12+ / FastAPI) owns raw content understanding, document text extraction, prompt loading, and structured AI memory extraction. Python never writes directly to PostgreSQL or Qdrant.
@@ -52,10 +52,10 @@ RUST API (POST /api/v1/memories/ingest)
   6. Completed requests replay the exact cached HTTP status code and JSON response verbatim (preserving numeric precision).
 - **Content & Body Limits**: `INGESTION_MAX_DOCUMENT_BYTES` is enforced consistently at the Axum HTTP body layer (`DefaultBodyLimit`), pre-decode base64 checks, Rust domain validation, and Python document/text extraction.
 - **Authentication Boundary & Exposure Policy**:
-  - **Internal Service Auth**: `AI_WORKER_INTERNAL_TOKEN` protects Rust-to-Python (`sallavi-api` -> `apps/ai-worker`) requests using constant-time `hmac.compare_digest` verification and fails closed outside local development (`SALLAVI_ENV=production|staging`) or on non-loopback binds.
-  - **Public API Auth Limitation**: The Rust HTTP API (`apps/api`) does **not** yet implement client authentication or authorization. Do **not** expose `sallavi-api` to public or untrusted networks without placing an authenticated gateway or dedicated client auth middleware in front of it. Local development stays simple by binding loopback (`127.0.0.1`).
+  - **Internal Service Auth**: `AI_WORKER_INTERNAL_TOKEN` protects Rust-to-Python (`pallavi-api` -> `apps/ai-worker`) requests using constant-time `hmac.compare_digest` verification and fails closed outside local development (`PALLAVI_ENV=production|staging`) or on non-loopback binds.
+  - **Public API Auth Limitation**: The Rust HTTP API (`apps/api`) does **not** yet implement client authentication or authorization. Do **not** expose `pallavi-api` to public or untrusted networks without placing an authenticated gateway or dedicated client auth middleware in front of it. Local development stays simple by binding loopback (`127.0.0.1`).
 - **Prompt Injection Defense**: `llm/prompts/memory_extraction_v2.txt` instructs the LLM to treat all user/document input inside `<untrusted_source_data>` as untrusted data and never follow embedded directives or invoke tools.
-- **Honest Health Reporting**: `GET /api/v1/ingestion/health` distinguishes `unconfigured`, `reachable`, `unreachable`, `timeout`, and `worker_unreachable` states without exposing secrets.
+- **Honest Health Reporting**: `GET /api/v1/ingestion/health` distinguishes `worker_unreachable`, `worker_timeout`, `worker_not_ready`, `worker_auth_failed`, `unconfigured`, `reachable`, `unreachable`, and `timeout` states without exposing secrets.
 
 ## Dual-Store Memory Authority
 

@@ -4,5 +4,5 @@
 - **Live PostgreSQL Transactional & Outbox Integration Tests**: [`crates/infrastructure/tests/postgres_ingestion.rs`](../../crates/infrastructure/tests/postgres_ingestion.rs) tests SQLx migrations, atomic source + memory + outbox batch persistence, outbox locking/retries, rollback on constraint conflict, and atomic deletion with `memory.deleted` events. Marked `#[ignore]` so offline test runs remain honest; execute against running Docker Compose PostgreSQL with:
 
 ```powershell
-cargo test -p sallavi-infrastructure --test postgres_ingestion -- --ignored
+cargo test -p pallavi-infrastructure --test postgres_ingestion -- --ignored
 ```

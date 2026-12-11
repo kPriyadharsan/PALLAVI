@@ -1,7 +1,7 @@
 """Embedding service module reserved for BAAI/bge-m3 dense + sparse inference."""
 
-from sallavi_ai_worker.schemas.embeddings import EmbedBatchRequest, EmbedBatchResponse
-from sallavi_ai_worker.services.base import LazyModelService, ModelNotInitializedError
+from pallavi_ai_worker.schemas.embeddings import EmbedBatchRequest, EmbedBatchResponse
+from pallavi_ai_worker.services.base import LazyModelService, ModelNotInitializedError
 
 
 class BgeM3EmbeddingService(LazyModelService):

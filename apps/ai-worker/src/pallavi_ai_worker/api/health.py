@@ -1,11 +1,11 @@
-"""Health endpoints for the SALLAVI Python AI Worker."""
+"""Health endpoints for the PALLAVI Python AI Worker."""
 
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request
 
-from sallavi_ai_worker import __version__
-from sallavi_ai_worker.schemas.common import (
+from pallavi_ai_worker import __version__
+from pallavi_ai_worker.schemas.common import (
     LivenessResponse,
     ReadinessResponse,
     ServiceHealthState,

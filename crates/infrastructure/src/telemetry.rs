@@ -5,7 +5,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use crate::config::LogFormat;
 
 const DEFAULT_LOG_FILTER: &str =
-    "info,sallavi_api=debug,sallavi_infrastructure=debug,tower_http=info,sqlx=warn";
+    "info,pallavi_api=debug,pallavi_infrastructure=debug,tower_http=info,sqlx=warn";
 
 /// Initializes structured tracing once per process.
 ///

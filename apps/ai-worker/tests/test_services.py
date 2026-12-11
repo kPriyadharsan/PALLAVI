@@ -4,13 +4,13 @@ import asyncio
 
 import pytest
 
-from sallavi_ai_worker.schemas import (
+from pallavi_ai_worker.schemas import (
     EmbedBatchRequest,
     ExtractMemoriesRequest,
     ModelLoadState,
     RerankRequest,
 )
-from sallavi_ai_worker.services import (
+from pallavi_ai_worker.services import (
     BgeM3EmbeddingService,
     BgeRerankerService,
     MemoryExtractionService,

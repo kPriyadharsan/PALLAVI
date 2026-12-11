@@ -1,19 +1,21 @@
+name: pallavi
+
 services:
   postgres:
     image: postgres:17.5-alpine
-    container_name: sallavi-postgres
+    container_name: pallavi-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-sallavi}
+      POSTGRES_USER: ${POSTGRES_USER:-pallavi}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env (run .\scripts\setup-dev.ps1)}
-      POSTGRES_DB: ${POSTGRES_DB:-sallavi_memory}
+      POSTGRES_DB: ${POSTGRES_DB:-pallavi_memory}
       POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
     ports:
       - "${POSTGRES_HOST_BIND:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
-      - sallavi_postgres_data:/var/lib/postgresql/data
+      - postgres_data:/var/lib/postgresql/data
     networks:
-      - sallavi_internal
+      - pallavi_internal
     logging:
       driver: json-file
       options:
@@ -23,7 +25,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "pg_isready -U ${POSTGRES_USER:-sallavi} -d ${POSTGRES_DB:-sallavi_memory}",
+          "pg_isready -U ${POSTGRES_USER:-pallavi} -d ${POSTGRES_DB:-pallavi_memory}",
         ]
       interval: 5s
       timeout: 5s
@@ -32,7 +34,7 @@ services:
 
   qdrant:
     image: qdrant/qdrant:v1.16.3
-    container_name: sallavi-qdrant
+    container_name: pallavi-qdrant
     restart: unless-stopped
     environment:
       QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
@@ -40,9 +42,9 @@ services:
       - "${QDRANT_HOST_BIND:-127.0.0.1}:${QDRANT_HTTP_PORT:-6333}:6333"
       - "${QDRANT_HOST_BIND:-127.0.0.1}:${QDRANT_GRPC_PORT:-6334}:6334"
     volumes:
-      - sallavi_qdrant_data:/qdrant/storage
+      - qdrant_data:/qdrant/storage
     networks:
-      - sallavi_internal
+      - pallavi_internal
     logging:
       driver: json-file
       options:
@@ -56,12 +58,13 @@ services:
       start_period: 10s
 
 networks:
-  sallavi_internal:
-    name: sallavi_internal
+  pallavi_internal:
+    name: pallavi_internal
     driver: bridge
 
 volumes:
-  sallavi_postgres_data:
+  # Physical volume names keep existing legacy storage identifiers so pre-rebrand data is preserved.
+  postgres_data:
     name: sallavi_postgres_data
-  sallavi_qdrant_data:
+  qdrant_data:
     name: sallavi_qdrant_data

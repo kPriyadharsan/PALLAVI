@@ -1,23 +1,23 @@
-"""Internal extraction and extraction-health endpoints for the SALLAVI Python AI Worker."""
+"""Internal extraction and extraction-health endpoints for the PALLAVI Python AI Worker."""
 
 from fastapi import APIRouter, Depends, Request, status
 from fastapi.responses import JSONResponse
 
-from sallavi_ai_worker.schemas.common import ErrorDetail, ErrorResponse
-from sallavi_ai_worker.schemas.extraction import (
+from pallavi_ai_worker.schemas.common import ErrorDetail, ErrorResponse
+from pallavi_ai_worker.schemas.extraction import (
     ExtractionHealthResponse,
     ExtractMemoriesRequest,
     ExtractMemoriesResponse,
 )
-from sallavi_ai_worker.security import verify_internal_service_token
-from sallavi_ai_worker.services.documents import UnsupportedDocumentError
-from sallavi_ai_worker.services.extraction import (
+from pallavi_ai_worker.security import verify_internal_service_token
+from pallavi_ai_worker.services.documents import UnsupportedDocumentError
+from pallavi_ai_worker.services.extraction import (
     ExtractionNotConfiguredError,
     ExtractionProviderError,
     ExtractionTimeoutError,
     InvalidExtractionResponseError,
 )
-from sallavi_ai_worker.services.prompts import PromptLoadError
+from pallavi_ai_worker.services.prompts import PromptLoadError
 
 router = APIRouter(tags=["extraction"], dependencies=[Depends(verify_internal_service_token)])
 

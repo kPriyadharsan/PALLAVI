@@ -1,6 +1,6 @@
 [package]
-name = "sallavi-domain"
-description = "Core domain entities, value objects, validation rules, and errors for SALLAVI"
+name = "pallavi-domain"
+description = "Core domain entities, value objects, validation rules, and errors for PALLAVI"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

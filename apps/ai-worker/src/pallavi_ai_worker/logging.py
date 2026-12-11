@@ -1,4 +1,4 @@
-"""Structured logging setup for the SALLAVI Python AI worker."""
+"""Structured logging setup for the PALLAVI Python AI worker."""
 
 import json
 import logging

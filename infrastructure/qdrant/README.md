@@ -1,6 +1,6 @@
 # Qdrant Vector Store Configuration
 
-Qdrant serves as SALLAVI's vector index for dense + sparse similarity search. PostgreSQL remains the authoritative source of truth for all memory records.
+Qdrant serves as PALLAVI's vector index for dense + sparse similarity search. PostgreSQL remains the authoritative source of truth for all memory records.
 
 ## Planned BGE-M3 Hybrid Collection Layout
 

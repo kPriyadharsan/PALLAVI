@@ -301,7 +301,7 @@ mod tests {
     fn builds_memory_created_and_deleted_outbox_events() {
         let memory = MemoryRecord::new(NewMemoryRecord {
             memory_type: MemoryType::Fact,
-            content: "SALLAVI persists outbox events transactionally.".to_owned(),
+            content: "PALLAVI persists outbox events transactionally.".to_owned(),
             source: "manual".to_owned(),
             source_id: None,
             importance: 0.9,

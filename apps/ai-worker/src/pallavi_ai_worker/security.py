@@ -4,7 +4,7 @@ import hmac
 
 from fastapi import HTTPException, Request, status
 
-from sallavi_ai_worker.config import WorkerSettings
+from pallavi_ai_worker.config import WorkerSettings
 
 
 def verify_internal_service_token(request: Request) -> None:

@@ -8,11 +8,11 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
-use sallavi_application::{
+use pallavi_application::{
     ApplicationError, CreateManualMemoryInput, CreatedMemoryResult, IdempotencyBeginOutcome,
     IdempotencyLease, IngestDocumentInput, IngestMemoryInput, IngestionResult,
 };
-use sallavi_domain::{
+use pallavi_domain::{
     MemoryId, MemoryRecord, MemoryType, SourceKind, max_base64_chars_for_bytes, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ use crate::state::{AppState, MemoryServices};
 const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 const IDEMPOTENCY_LEASE_SECS: u64 = 60;
 
-/// Serialized authoritative memory record returned by SALLAVI HTTP endpoints.
+/// Serialized authoritative memory record returned by PALLAVI HTTP endpoints.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct MemoryDto {
     pub id: Uuid,
@@ -88,7 +88,7 @@ impl From<&IngestionResult> for IngestMemoriesHttpResponse {
             outbox_event_ids: result
                 .outbox_event_ids
                 .iter()
-                .map(sallavi_domain::OutboxEventId::as_uuid)
+                .map(pallavi_domain::OutboxEventId::as_uuid)
                 .collect(),
         }
     }
@@ -99,7 +99,7 @@ impl From<&IngestionResult> for IngestMemoriesHttpResponse {
 pub struct CreateMemoryHttpRequest {
     #[schema(example = "preference")]
     pub memory_type: String,
-    #[schema(example = "User prefers Rust Edition 2024 for SALLAVI core services.")]
+    #[schema(example = "User prefers Rust Edition 2024 for PALLAVI core services.")]
     pub content: String,
     #[schema(example = "manual")]
     pub source_type: Option<String>,
@@ -137,7 +137,7 @@ pub struct IngestDocumentHttpRequest {
 /// Request payload for `POST /api/v1/memories/ingest` (intelligent AI extraction pipeline).
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct IngestMemoriesHttpRequest {
-    #[schema(example = "I am learning Rust and want to use it as a major technology in SALLAVI.")]
+    #[schema(example = "I am learning Rust and want to use it as a major technology in PALLAVI.")]
     pub content: Option<String>,
     pub document: Option<IngestDocumentHttpRequest>,
     #[schema(example = "manual")]

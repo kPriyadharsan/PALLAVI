@@ -6,12 +6,12 @@ use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sallavi_application::{
+use pallavi_application::{
     ApplicationError, DependencyCheckResult, DependencyHealthState, DependencyProbe,
     IdempotencyCompletion, ListMemoriesQuery, MemoryPage, MemoryRepository, MemorySourceRepository,
     TransactionalMemoryStore,
 };
-use sallavi_domain::{
+use pallavi_domain::{
     MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType, OutboxEvent, SourceKind,
 };
 use serde_json::Value;

@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sallavi_application::{ApplicationError, OutboxRecoveryReport, OutboxRepository};
-use sallavi_domain::{
+use pallavi_application::{ApplicationError, OutboxRecoveryReport, OutboxRepository};
+use pallavi_domain::{
     DomainError, OutboxAggregateType, OutboxEvent, OutboxEventId, OutboxEventType, OutboxStatus,
 };
 use serde_json::Value;

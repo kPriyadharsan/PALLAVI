@@ -1,4 +1,4 @@
-//! Core domain layer for SALLAVI.
+//! Core domain layer for PALLAVI.
 //!
 //! Contains pure business entities, value objects, invariants, and domain errors.
 //! This crate intentionally has zero database, HTTP, or transport dependencies.

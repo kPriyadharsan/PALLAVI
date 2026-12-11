@@ -9,7 +9,7 @@ from io import BytesIO
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
-from sallavi_ai_worker.schemas.extraction import ExtractionDocumentPayload
+from pallavi_ai_worker.schemas.extraction import ExtractionDocumentPayload
 
 SUPPORTED_MIME_TYPES = {
     "text/plain",

@@ -36,7 +36,7 @@ pub struct MemoryCandidate {
 }
 
 impl MemoryCandidate {
-    /// Validates candidate fields using SALLAVI domain invariants.
+    /// Validates candidate fields using PALLAVI domain invariants.
     pub fn new(input: NewMemoryCandidate) -> Result<Self, DomainError> {
         let content = MemoryContent::new(&input.content)?;
         let importance = ImportanceScore::new(input.importance)?;
@@ -180,18 +180,18 @@ mod tests {
             memory_type: MemoryType::Preference,
             importance: 0.9,
             confidence: 0.95,
-            entities: vec!["Rust".to_owned(), "rust".to_owned(), "SALLAVI".to_owned()],
+            entities: vec!["Rust".to_owned(), "rust".to_owned(), "PALLAVI".to_owned()],
             tags: vec!["Programming".to_owned(), "programming".to_owned()],
         })
         .unwrap();
 
-        assert_eq!(candidate.entities, vec!["Rust", "SALLAVI"]);
+        assert_eq!(candidate.entities, vec!["Rust", "PALLAVI"]);
         assert_eq!(candidate.tags, vec!["programming"]);
 
         let record = candidate
             .into_memory_record("manual", None, json!({"prompt_version": "v1"}))
             .unwrap();
-        assert_eq!(record.metadata["entities"], json!(["Rust", "SALLAVI"]));
+        assert_eq!(record.metadata["entities"], json!(["Rust", "PALLAVI"]));
         assert_eq!(record.metadata["tags"], json!(["programming"]));
         assert_eq!(record.metadata["prompt_version"], json!("v1"));
     }
@@ -231,7 +231,7 @@ mod tests {
         })
         .unwrap();
         let distinct = MemoryCandidate::new(NewMemoryCandidate {
-            content: "SALLAVI uses PostgreSQL".to_owned(),
+            content: "PALLAVI uses PostgreSQL".to_owned(),
             memory_type: MemoryType::Fact,
             importance: 0.85,
             confidence: 0.9,

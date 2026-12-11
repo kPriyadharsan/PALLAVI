@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use sallavi_application::{
+use pallavi_application::{
     CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase,
     GetIngestionHealthUseCase, GetMemoryUseCase, IdempotencyStore, IngestMemoryUseCase,
     ListMemoriesUseCase,
 };
-use sallavi_domain::DEFAULT_MAX_DOCUMENT_BYTES;
+use pallavi_domain::DEFAULT_MAX_DOCUMENT_BYTES;
 
 /// Container for memory and ingestion use cases injected into HTTP handlers.
 #[derive(Clone)]
@@ -33,7 +33,7 @@ impl AppState {
     /// Creates an application state containing readiness probes (useful for health-only tests).
     pub fn new(readiness_use_case: Arc<CheckReadinessUseCase>) -> Self {
         Self {
-            service_name: "sallavi-api",
+            service_name: "pallavi-api",
             service_version: env!("CARGO_PKG_VERSION"),
             readiness_use_case,
             memory_services: None,
@@ -46,7 +46,7 @@ impl AppState {
         memory_services: MemoryServices,
     ) -> Self {
         Self {
-            service_name: "sallavi-api",
+            service_name: "pallavi-api",
             service_version: env!("CARGO_PKG_VERSION"),
             readiness_use_case,
             memory_services: Some(memory_services),

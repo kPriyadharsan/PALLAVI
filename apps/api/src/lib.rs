@@ -1,4 +1,4 @@
-//! SALLAVI HTTP API application crate.
+//! PALLAVI HTTP API application crate.
 
 pub mod error;
 pub mod middleware;
@@ -9,8 +9,8 @@ pub mod state;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
-use sallavi_domain::max_http_body_bytes_for_limit;
-use sallavi_infrastructure::CorsConfig;
+use pallavi_domain::max_http_body_bytes_for_limit;
+use pallavi_infrastructure::CorsConfig;
 use std::time::Duration;
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
@@ -25,7 +25,7 @@ pub fn build_router(
     state: AppState,
     cors_config: &CorsConfig,
     request_timeout: Duration,
-) -> Result<Router, sallavi_infrastructure::ConfigError> {
+) -> Result<Router, pallavi_infrastructure::ConfigError> {
     let max_body_bytes = max_http_body_bytes_for_limit(state.max_document_bytes());
 
     let api_v1 = Router::new()

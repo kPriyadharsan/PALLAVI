@@ -12,13 +12,13 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-authors = ["SALLAVI Contributors"]
-repository = "https://github.com/kPriyadharsan/SALLAVI"
+authors = ["PALLAVI Contributors"]
+repository = "https://github.com/kPriyadharsan/PALLAVI"
 
 [workspace.dependencies]
-sallavi-domain = { path = "crates/domain" }
-sallavi-application = { path = "crates/application" }
-sallavi-infrastructure = { path = "crates/infrastructure" }
+pallavi-domain = { path = "crates/domain" }
+pallavi-application = { path = "crates/application" }
+pallavi-infrastructure = { path = "crates/infrastructure" }
 
 # Async & Web
 tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "signal", "time", "net"] }

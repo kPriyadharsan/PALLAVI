@@ -1,7 +1,7 @@
 """Reranking service module reserved for BGE cross-encoder relevance ranking."""
 
-from sallavi_ai_worker.schemas.reranking import RerankRequest, RerankResponse
-from sallavi_ai_worker.services.base import LazyModelService, ModelNotInitializedError
+from pallavi_ai_worker.schemas.reranking import RerankRequest, RerankResponse
+from pallavi_ai_worker.services.base import LazyModelService, ModelNotInitializedError
 
 
 class BgeRerankerService(LazyModelService):

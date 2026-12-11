@@ -1,7 +1,7 @@
 [project]
-name = "sallavi-workspace"
+name = "pallavi-workspace"
 version = "0.1.0"
-description = "SALLAVI monorepo Python tooling configuration"
+description = "PALLAVI monorepo Python tooling configuration"
 requires-python = ">=3.12"
 
 [tool.pytest.ini_options]

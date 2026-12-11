@@ -121,8 +121,8 @@ mod tests {
     #[test]
     fn validates_collection_names() {
         assert_eq!(
-            validate_collection_name("sallavi_memories-v1").unwrap(),
-            "sallavi_memories-v1"
+            validate_collection_name("pallavi_memories-v1").unwrap(),
+            "pallavi_memories-v1"
         );
         assert!(validate_collection_name("bad name/1").is_err());
     }

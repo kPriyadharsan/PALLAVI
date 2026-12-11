@@ -1,4 +1,4 @@
-"""FastAPI entry point and application factory for SALLAVI Python AI Worker."""
+"""FastAPI entry point and application factory for PALLAVI Python AI Worker."""
 
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -10,19 +10,19 @@ from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from sallavi_ai_worker import __version__
-from sallavi_ai_worker.api.router import api_v1_router
-from sallavi_ai_worker.config import WorkerSettings, get_settings
-from sallavi_ai_worker.logging import configure_logging
-from sallavi_ai_worker.schemas.common import ErrorDetail, ErrorResponse
-from sallavi_ai_worker.security import verify_internal_service_token
-from sallavi_ai_worker.services import (
+from pallavi_ai_worker import __version__
+from pallavi_ai_worker.api.router import api_v1_router
+from pallavi_ai_worker.config import WorkerSettings, get_settings
+from pallavi_ai_worker.logging import configure_logging
+from pallavi_ai_worker.schemas.common import ErrorDetail, ErrorResponse
+from pallavi_ai_worker.security import verify_internal_service_token
+from pallavi_ai_worker.services import (
     BgeM3EmbeddingService,
     BgeRerankerService,
     MemoryExtractionService,
 )
 
-logger = logging.getLogger("sallavi_ai_worker")
+logger = logging.getLogger("pallavi_ai_worker")
 
 __all__ = ["WorkerServices", "app", "create_app", "verify_internal_service_token"]
 
@@ -61,17 +61,17 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         logger.info(
-            "SALLAVI AI worker started (lazy_load_models=%s, extraction_provider=%s)",
+            "PALLAVI AI worker started (lazy_load_models=%s, extraction_provider=%s)",
             resolved_settings.lazy_load_models,
             resolved_settings.extraction_provider or "unconfigured",
         )
         yield
-        logger.info("SALLAVI AI worker shutting down")
+        logger.info("PALLAVI AI worker shutting down")
 
     app = FastAPI(
-        title="SALLAVI AI Worker",
+        title="PALLAVI AI Worker",
         version=__version__,
-        description="Internal AI/ML inference service for SALLAVI (lazy model lifecycle)",
+        description="Internal AI/ML inference service for PALLAVI (lazy model lifecycle)",
         lifespan=lifespan,
     )
     app.state.settings = resolved_settings

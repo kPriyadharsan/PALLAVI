@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sallavi_domain::{
+use pallavi_domain::{
     MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType, OutboxEvent, OutboxEventId,
     OutboxStatus, SourceKind, validate_collection_name,
 };

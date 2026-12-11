@@ -3,8 +3,8 @@
 import pytest
 from pydantic import ValidationError
 
-from sallavi_ai_worker.config import WorkerSettings
-from sallavi_ai_worker.schemas import (
+from pallavi_ai_worker.config import WorkerSettings
+from pallavi_ai_worker.schemas import (
     EmbedBatchRequest,
     EmbedBatchResponse,
     ExtractedMemoryCandidate,
@@ -17,9 +17,9 @@ from sallavi_ai_worker.schemas import (
 
 def test_embed_batch_request_validates_inputs() -> None:
     req = EmbedBatchRequest(
-        inputs=[{"id": "mem-1", "text": "  SALLAVI uses Qdrant for vectors.  "}]
+        inputs=[{"id": "mem-1", "text": "  PALLAVI uses Qdrant for vectors.  "}]
     )
-    assert req.inputs[0].text == "SALLAVI uses Qdrant for vectors."
+    assert req.inputs[0].text == "PALLAVI uses Qdrant for vectors."
     assert req.return_dense is True
     assert req.return_sparse is True
 

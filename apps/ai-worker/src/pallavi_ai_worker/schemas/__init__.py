@@ -1,6 +1,6 @@
-"""Pydantic request and response contracts for SALLAVI AI Worker."""
+"""Pydantic request and response contracts for PALLAVI AI Worker."""
 
-from sallavi_ai_worker.schemas.common import (
+from pallavi_ai_worker.schemas.common import (
     ErrorDetail,
     ErrorResponse,
     LivenessResponse,
@@ -8,14 +8,14 @@ from sallavi_ai_worker.schemas.common import (
     ReadinessResponse,
     ServiceHealthState,
 )
-from sallavi_ai_worker.schemas.embeddings import (
+from pallavi_ai_worker.schemas.embeddings import (
     DenseSparseEmbeddingItem,
     EmbedBatchRequest,
     EmbedBatchResponse,
     EmbeddingInputItem,
     SparseVectorPayload,
 )
-from sallavi_ai_worker.schemas.extraction import (
+from pallavi_ai_worker.schemas.extraction import (
     ExtractedMemoryCandidate,
     ExtractionDocumentPayload,
     ExtractionHealthResponse,
@@ -24,7 +24,7 @@ from sallavi_ai_worker.schemas.extraction import (
     ExtractMemoriesResponse,
     MemoryCandidateType,
 )
-from sallavi_ai_worker.schemas.reranking import (
+from pallavi_ai_worker.schemas.reranking import (
     RerankCandidateItem,
     RerankRequest,
     RerankResponse,

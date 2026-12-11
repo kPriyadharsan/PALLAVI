@@ -1,1 +1,1 @@
-"""Test package for SALLAVI Python AI Worker."""
+"""Test package for PALLAVI Python AI Worker."""

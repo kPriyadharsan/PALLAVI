@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
-use sallavi_application::DependencyHealthState;
+use pallavi_application::DependencyHealthState;
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -15,7 +15,7 @@ use crate::state::AppState;
 pub struct LivenessResponse {
     #[schema(example = "ok")]
     pub status: &'static str,
-    #[schema(example = "sallavi-api")]
+    #[schema(example = "pallavi-api")]
     pub service: &'static str,
     #[schema(example = "0.1.0")]
     pub version: &'static str,
@@ -38,7 +38,7 @@ pub struct DependencyHealthDto {
 pub struct ReadinessResponse {
     #[schema(example = "ready")]
     pub status: &'static str,
-    #[schema(example = "sallavi-api")]
+    #[schema(example = "pallavi-api")]
     pub service: &'static str,
     #[schema(example = "0.1.0")]
     pub version: &'static str,
@@ -52,7 +52,7 @@ pub struct ReadinessResponse {
     path = "/api/v1/health/live",
     tag = "health",
     responses(
-        (status = 200, description = "SALLAVI API is running", body = LivenessResponse)
+        (status = 200, description = "PALLAVI API is running", body = LivenessResponse)
     )
 )]
 pub async fn health_live(State(state): State<AppState>) -> (StatusCode, Json<LivenessResponse>) {

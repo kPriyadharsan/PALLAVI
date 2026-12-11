@@ -2,12 +2,13 @@
 
 from fastapi.testclient import TestClient
 
-from sallavi_ai_worker.config import WorkerSettings
-from sallavi_ai_worker.main import create_app
+from pallavi_ai_worker.config import WorkerSettings
+from pallavi_ai_worker.main import create_app
 
 
 def _make_client() -> TestClient:
     settings = WorkerSettings(
+        _env_file=None,
         AI_WORKER_CORS_ALLOWED_ORIGINS="http://127.0.0.1:8080",
         AI_LAZY_LOAD_MODELS=True,
     )
@@ -23,7 +24,7 @@ def test_health_live_returns_ok() -> None:
     assert "x-request-id" in response.headers
     payload = response.json()
     assert payload["status"] == "ok"
-    assert payload["service"] == "sallavi-ai-worker"
+    assert payload["service"] == "pallavi-ai-worker"
 
 
 def test_health_ready_reports_lazy_unloaded_models() -> None:
@@ -47,7 +48,7 @@ def test_openapi_schema_is_accessible() -> None:
 
     assert response.status_code == 200
     spec = response.json()
-    assert spec["info"]["title"] == "SALLAVI AI Worker"
+    assert spec["info"]["title"] == "PALLAVI AI Worker"
     assert "/api/v1/health/live" in spec["paths"]
     assert "/api/v1/health/ready" in spec["paths"]
 

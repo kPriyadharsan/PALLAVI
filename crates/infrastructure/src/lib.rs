@@ -1,4 +1,4 @@
-//! Infrastructure layer for SALLAVI.
+//! Infrastructure layer for PALLAVI.
 //!
 //! Provides concrete implementations of application ports for PostgreSQL, Qdrant,
 //! environment configuration, structured tracing, and Python AI worker communication.

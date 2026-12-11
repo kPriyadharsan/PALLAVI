@@ -3,20 +3,20 @@
 //!
 //! Marked `#[ignore]` so unit test suites run cleanly without Docker.
 //! Run when PostgreSQL is up via:
-//! `cargo test -p sallavi-infrastructure --test postgres_ingestion -- --ignored`
+//! `cargo test -p pallavi-infrastructure --test postgres_ingestion -- --ignored`
 
 use std::time::Duration;
 
 use chrono::Utc;
-use sallavi_application::{
+use pallavi_application::{
     ApplicationError, IdempotencyBeginOutcome, IdempotencyCompletion, IdempotencyStore,
     ListMemoriesQuery, MemoryRepository, OutboxRepository, TransactionalMemoryStore,
 };
-use sallavi_domain::{
+use pallavi_domain::{
     MemoryId, MemoryRecord, MemorySource, MemoryType, NewMemoryRecord, NewMemorySource,
     OutboxEvent, OutboxStatus, SourceKind, sha256_hex,
 };
-use sallavi_infrastructure::{
+use pallavi_infrastructure::{
     AppConfig, PgIdempotencyStore, PgMemoryRepository, PgOutboxRepository,
     PgTransactionalMemoryStore, connect_pool, run_migrations,
 };
@@ -71,7 +71,7 @@ async fn persists_source_memories_and_outbox_atomically_and_deletes_with_event()
         source_id: Some(source.id),
         importance: 0.85,
         confidence: 0.95,
-        metadata: json!({"entities": ["SALLAVI"]}),
+        metadata: json!({"entities": ["PALLAVI"]}),
     })
     .unwrap();
 
@@ -266,7 +266,7 @@ async fn outbox_final_attempt_crash_moves_to_dead_letter_and_rejects_stale_worke
             .record_failure(event.id, "worker-crash", "late fail", Utc::now())
             .await
             .unwrap_err(),
-        ApplicationError::Domain(sallavi_domain::DomainError::Conflict(_))
+        ApplicationError::Domain(pallavi_domain::DomainError::Conflict(_))
     ));
 
     let report = outbox_repo.recover_expired_leases().await.unwrap();

@@ -1,9 +1,9 @@
-# SALLAVI
+# PALLAVI
 
-**SALLAVI** is a modular, local-first Personal AI Agent infrastructure engineered with a **Rust (Edition 2024)** core, a **Python 3.12+ FastAPI** AI/ML inference worker, **PostgreSQL** as the authoritative structured memory store, and **Qdrant** as the vector search index.
+**PALLAVI** is a modular, local-first Personal AI Agent infrastructure engineered with a **Rust (Edition 2024)** core, a **Python 3.12+ FastAPI** AI/ML inference worker, **PostgreSQL** as the authoritative structured memory store, and **Qdrant** as the vector search index.
 
-> **Repository:** <https://github.com/kPriyadharsan/SALLAVI>  
-> **Current Phase:** Milestone 02 — Intelligent Memory Ingestion Engine  
+> **Repository:** <https://github.com/kPriyadharsan/PALLAVI>  
+> **Current Phase:** Milestones 01–02.2 (Foundation, Intelligent Ingestion, Security Hardening & Crash Recovery; Milestone 03 not yet started)  
 > **Architecture Reference:** [docs/architecture.md](docs/architecture.md)
 
 ---
@@ -43,8 +43,8 @@
 ### 2. Clone & Create `.env`
 
 ```powershell
-git clone https://github.com/kPriyadharsan/SALLAVI.git
-cd SALLAVI
+git clone https://github.com/kPriyadharsan/PALLAVI.git
+cd PALLAVI
 ```
 
 Run the Windows bootstrap script (recommended — creates `.env` from `.env.example` only if missing, generates strong local random secrets without printing them, validates Compose, starts PostgreSQL and Qdrant, and sets up `.venv`):
@@ -64,18 +64,18 @@ If you copied manually, **you must set `POSTGRES_PASSWORD`** in `.env` before st
 ### 3. Configure Environment Variables
 
 - **Required** (already populated by `.\scripts\setup-dev.ps1`):
-  - `POSTGRES_USER` (default `sallavi`), `POSTGRES_DB` (default `sallavi_memory`), `POSTGRES_PASSWORD` (must be non-empty).
+  - `POSTGRES_USER` (default `pallavi` for new installs), `POSTGRES_DB` (default `pallavi_memory` for new installs), `POSTGRES_PASSWORD` (must be non-empty).
   - Leave `DATABASE_URL` commented out in local dev so Rust automatically derives it from `POSTGRES_*` without credential drift.
 - **Internal vs. Public Security**:
-  - `AI_WORKER_INTERNAL_TOKEN` protects **internal Rust-to-Python (`sallavi-api` -> `apps/ai-worker`)** calls and is verified using constant-time comparison. Outside local development (`SALLAVI_ENV=production` or `staging`), startup fails closed if it is unset.
+  - `AI_WORKER_INTERNAL_TOKEN` protects **internal Rust-to-Python (`pallavi-api` -> `apps/ai-worker`)** calls and is verified using constant-time comparison. Outside local development (`PALLAVI_ENV=production` or `staging`), startup fails closed if it is unset.
   - Keep `API_HOST=127.0.0.1` and `AI_WORKER_HOST=127.0.0.1` for local development on loopback.
-  - **Public Exposure Warning**: The Rust API does **not** yet implement client authentication or authorization. Never expose `sallavi-api` directly to public or untrusted networks without placing an authenticated gateway or auth layer in front of it.
+  - **Public Exposure Warning**: The Rust API does **not** yet implement client authentication or authorization. Never expose `pallavi-api` directly to public or untrusted networks without placing an authenticated gateway or auth layer in front of it.
 - **Optional AI Extraction (`POST /api/v1/memories/ingest`)**:
-  - `SALLAVI_EXTRACTION_PROVIDER=openai_compatible`
-  - `SALLAVI_EXTRACTION_BASE_URL` (e.g., `http://127.0.0.1:11434/v1` for local Ollama or `https://api.openai.com/v1`)
-  - `SALLAVI_EXTRACTION_API_KEY` (leave blank for local unauthenticated servers)
-  - `SALLAVI_EXTRACTION_MODEL` (e.g., `qwen2.5:14b` or `gpt-4o-mini`)
-  - `SALLAVI_EXTRACTION_TIMEOUT_SECS=30`
+  - `PALLAVI_EXTRACTION_PROVIDER=openai_compatible`
+  - `PALLAVI_EXTRACTION_BASE_URL` (e.g., `http://127.0.0.1:11434/v1` for local Ollama or `https://api.openai.com/v1`)
+  - `PALLAVI_EXTRACTION_API_KEY` (leave blank for local unauthenticated servers)
+  - `PALLAVI_EXTRACTION_MODEL` (e.g., `qwen2.5:14b` or `gpt-4o-mini`)
+  - `PALLAVI_EXTRACTION_TIMEOUT_SECS=30`
 
 ### 4. Start Docker Services & Verify PostgreSQL and Qdrant Health
 
@@ -87,7 +87,7 @@ docker compose up -d --wait
 docker compose ps
 ```
 
-Verify both `sallavi-postgres` and `sallavi-qdrant` show status `Up (healthy)` in `docker compose ps`, and confirm Qdrant HTTP readiness:
+Verify both `pallavi-postgres` and `pallavi-qdrant` show status `Up (healthy)` in `docker compose ps`, and confirm Qdrant HTTP readiness:
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:6333/readyz
@@ -103,7 +103,7 @@ python -m venv .venv
 
 ### 6. Run Database Migrations & Start Services
 
-`sallavi-api` automatically applies SQLx migrations (`infrastructure/postgres/migrations/`) on startup when `RUN_MIGRATIONS_ON_STARTUP=true` (the default).
+`pallavi-api` automatically applies SQLx migrations (`infrastructure/postgres/migrations/`) on startup when `RUN_MIGRATIONS_ON_STARTUP=true` (the default).
 
 Option A — Start all services (Docker infra, Python AI Worker, and Rust Core API) without duplicates using the PowerShell launcher:
 
@@ -115,15 +115,15 @@ Option B — Open two PowerShell terminals at the repository root and run each s
 
 ```powershell
 # Terminal 1 — Rust Core API (applies SQLx migrations on startup)
-cargo run -p sallavi-api
+cargo run -p pallavi-api
 ```
 
 ```powershell
 # Terminal 2 — Python AI Worker
-.\.venv\Scripts\python.exe -m uvicorn sallavi_ai_worker.main:app --app-dir apps/ai-worker/src --host 127.0.0.1 --port 8090
+.\.venv\Scripts\python.exe -m uvicorn pallavi_ai_worker.main:app --app-dir apps/ai-worker/src --host 127.0.0.1 --port 8090
 ```
 
-*(If running standalone API smoke checks without Docker, set `$env:RUN_MIGRATIONS_ON_STARTUP = "false"` before `cargo run -p sallavi-api`.)*
+*(If running standalone API smoke checks without Docker, set `$env:RUN_MIGRATIONS_ON_STARTUP = "false"` before `cargo run -p pallavi-api`.)*
 
 ---
 
@@ -143,7 +143,7 @@ cargo run -p sallavi-api
 ```powershell
 $manualBody = @{
     memory_type  = "preference"
-    content      = "User prefers Rust Edition 2024 for SALLAVI core services."
+    content      = "User prefers Rust Edition 2024 for PALLAVI core services."
     source_type  = "manual"
     source_title = "Architecture preferences"
     importance   = 0.9
@@ -164,7 +164,7 @@ $created | ConvertTo-Json -Depth 5
 
 ```powershell
 $ingestBody = @{
-    content      = "I am learning Rust and want to use it as a major technology in SALLAVI."
+    content      = "I am learning Rust and want to use it as a major technology in PALLAVI."
     source_type  = "manual"
     source_title = "Rust learning goals"
 } | ConvertTo-Json
@@ -187,7 +187,7 @@ $docBody = @{
     document     = @{
         filename     = "notes.md"
         content_type = "text/markdown"
-        content_text = "# SALLAVI Notes`nPostgreSQL is the authoritative memory store."
+        content_text = "# PALLAVI Notes`nPostgreSQL is the authoritative memory store."
     }
 } | ConvertTo-Json -Depth 4
 
@@ -243,14 +243,14 @@ cargo test --workspace
 Run live PostgreSQL integration tests (requires running Docker Compose PostgreSQL and `.env`):
 
 ```powershell
-cargo test -p sallavi-infrastructure --test postgres_ingestion -- --ignored
+cargo test -p pallavi-infrastructure --test postgres_ingestion -- --ignored
 ```
 
 ---
 
 ## Stopping Services Safely (Preserving Data)
 
-Stop containers without removing persistent named volumes (`sallavi_postgres_data` and `sallavi_qdrant_data`):
+Stop containers without removing persistent named volumes (`postgres_data` and `qdrant_data`, backed by existing Docker storage volumes):
 
 ```powershell
 # Pause/stop containers without removing them
