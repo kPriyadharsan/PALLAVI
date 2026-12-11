@@ -41,9 +41,11 @@ cd SALLAVI
 Copy-Item .env.example .env
 ```
 
-Edit `.env`:
-- Replace `POSTGRES_PASSWORD` (and the matching password inside `DATABASE_URL`).
-- To enable AI extraction (`POST /api/v1/memories/ingest`), configure:
+- Edit `.env`:
+  - Replace `POSTGRES_PASSWORD` (and the matching password inside `DATABASE_URL`).
+  - Outside local development (`SALLAVI_ENV=production` or `staging`), `AI_WORKER_INTERNAL_TOKEN` **must** be set on both Rust and Python services (startup fails closed if missing).
+  - For request-level idempotency, clients may pass an `Idempotency-Key` header on `POST /api/v1/memories` and `POST /api/v1/memories/ingest`.
+  - To enable AI extraction (`POST /api/v1/memories/ingest`), configure:
   - `SALLAVI_EXTRACTION_PROVIDER=openai_compatible`
   - `SALLAVI_EXTRACTION_BASE_URL` (e.g., `http://127.0.0.1:11434/v1` for local Ollama or `https://api.openai.com/v1`)
   - `SALLAVI_EXTRACTION_API_KEY` (leave blank for local unauthenticated servers)

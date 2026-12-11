@@ -58,8 +58,15 @@ class DocumentTextExtractor:
                 "supported: text/plain, text/markdown, application/pdf"
             )
 
+        max_b64_chars = ((self.max_bytes + 2) // 3) * 4
+        b64_text = payload.content_base64.strip()
+        if len(b64_text) > max_b64_chars:
+            raise UnsupportedDocumentError(
+                f"document exceeds maximum size of {self.max_bytes} bytes"
+            )
+
         try:
-            raw_bytes = base64.b64decode(payload.content_base64, validate=True)
+            raw_bytes = base64.b64decode(b64_text, validate=True)
         except (binascii.Error, ValueError) as exc:
             raise UnsupportedDocumentError("invalid base64 document payload") from exc
 

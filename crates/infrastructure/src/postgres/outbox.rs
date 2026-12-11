@@ -1,17 +1,18 @@
 use std::str::FromStr;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sallavi_application::{ApplicationError, OutboxRepository};
 use sallavi_domain::{
-    OutboxAggregateType, OutboxEvent, OutboxEventId, OutboxEventType, OutboxStatus,
+    DomainError, OutboxAggregateType, OutboxEvent, OutboxEventId, OutboxEventType, OutboxStatus,
 };
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
 
-/// Parameterized `SQLx` implementation of [`OutboxRepository`].
+/// Parameterized `SQLx` implementation of [`OutboxRepository`] with lease recovery and dead-lettering.
 #[derive(Clone)]
 pub struct PgOutboxRepository {
     pool: PgPool,
@@ -37,12 +38,15 @@ pub(crate) async fn insert_outbox_event_tx(
             payload,
             status,
             attempts,
+            max_attempts,
+            locked_by,
+            locked_until,
             available_at,
             created_at,
             processed_at,
             last_error
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         ",
     )
     .bind(event.id.as_uuid())
@@ -52,6 +56,9 @@ pub(crate) async fn insert_outbox_event_tx(
     .bind(&event.payload)
     .bind(event.status.as_str())
     .bind(event.attempts)
+    .bind(event.max_attempts)
+    .bind(event.locked_by.as_deref())
+    .bind(event.locked_until)
     .bind(event.available_at)
     .bind(event.created_at)
     .bind(event.processed_at)
@@ -81,23 +88,42 @@ impl OutboxRepository for PgOutboxRepository {
         Ok(())
     }
 
-    async fn fetch_pending(&self, limit: u32) -> Result<Vec<OutboxEvent>, ApplicationError> {
+    async fn claim_pending(
+        &self,
+        worker_id: &str,
+        lease_duration: Duration,
+        limit: u32,
+    ) -> Result<Vec<OutboxEvent>, ApplicationError> {
+        let trimmed_worker = worker_id.trim();
+        if trimmed_worker.is_empty() || trimmed_worker.len() > 128 {
+            return Err(ApplicationError::from(DomainError::Validation(
+                "worker_id must be between 1 and 128 characters".to_owned(),
+            )));
+        }
+
         let clamped_limit = i64::from(limit.clamp(1, 500));
+        let lease_secs = lease_duration.as_secs_f64().max(1.0);
 
         let rows = sqlx::query(
             r"
             WITH claimed AS (
                 SELECT id
                 FROM outbox_events
-                WHERE status IN ('pending', 'failed')
-                  AND available_at <= NOW()
+                WHERE attempts < max_attempts
+                  AND (
+                      (status IN ('pending', 'failed') AND available_at <= NOW())
+                      OR
+                      (status = 'processing' AND locked_until IS NOT NULL AND locked_until <= NOW())
+                  )
                 ORDER BY available_at ASC, created_at ASC
                 LIMIT $1
                 FOR UPDATE SKIP LOCKED
             )
             UPDATE outbox_events AS target
             SET status = 'processing',
-                attempts = target.attempts + 1
+                attempts = target.attempts + 1,
+                locked_by = $2,
+                locked_until = NOW() + make_interval(secs => $3)
             FROM claimed
             WHERE target.id = claimed.id
             RETURNING
@@ -108,6 +134,9 @@ impl OutboxRepository for PgOutboxRepository {
                 target.payload,
                 target.status,
                 target.attempts,
+                target.max_attempts,
+                target.locked_by,
+                target.locked_until,
                 target.available_at,
                 target.created_at,
                 target.processed_at,
@@ -115,27 +144,40 @@ impl OutboxRepository for PgOutboxRepository {
             ",
         )
         .bind(clamped_limit)
+        .bind(trimmed_worker)
+        .bind(lease_secs)
         .fetch_all(&self.pool)
         .await
         .map_err(|err| {
-            tracing::error!(error = %err, "failed claiming pending outbox events");
-            ApplicationError::Persistence("failed fetching pending outbox events".to_owned())
+            tracing::error!(error = %err, worker_id = %trimmed_worker, "failed claiming pending outbox events");
+            ApplicationError::Persistence("failed claiming pending outbox events".to_owned())
         })?;
 
         rows.iter().map(map_outbox_row).collect()
     }
 
-    async fn mark_processed(&self, event_id: OutboxEventId) -> Result<bool, ApplicationError> {
+    async fn mark_processed(
+        &self,
+        event_id: OutboxEventId,
+        worker_id: &str,
+    ) -> Result<bool, ApplicationError> {
         let result = sqlx::query(
             r"
             UPDATE outbox_events
             SET status = 'processed',
-                processed_at = NOW(),
+                processed_at = COALESCE(processed_at, NOW()),
+                locked_by = NULL,
+                locked_until = NULL,
                 last_error = NULL
             WHERE id = $1
+              AND (
+                  status = 'processed'
+                  OR (status = 'processing' AND locked_by = $2)
+              )
             ",
         )
         .bind(event_id.as_uuid())
+        .bind(worker_id.trim())
         .execute(&self.pool)
         .await
         .map_err(|err| {
@@ -149,30 +191,49 @@ impl OutboxRepository for PgOutboxRepository {
     async fn record_failure(
         &self,
         event_id: OutboxEventId,
+        worker_id: &str,
         error: &str,
         retry_at: DateTime<Utc>,
-    ) -> Result<bool, ApplicationError> {
+    ) -> Result<OutboxStatus, ApplicationError> {
         let truncated_error: String = error.chars().take(1_024).collect();
-        let result = sqlx::query(
+        let row = sqlx::query(
             r"
             UPDATE outbox_events
-            SET status = 'failed',
-                available_at = $2,
-                last_error = $3
+            SET status = CASE
+                    WHEN attempts >= max_attempts THEN 'dead_letter'
+                    ELSE 'failed'
+                END,
+                available_at = $3,
+                locked_by = NULL,
+                locked_until = NULL,
+                last_error = $4
             WHERE id = $1
+              AND status = 'processing'
+              AND locked_by = $2
+            RETURNING status
             ",
         )
         .bind(event_id.as_uuid())
+        .bind(worker_id.trim())
         .bind(retry_at)
         .bind(truncated_error)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|err| {
             tracing::error!(error = %err, event_id = %event_id, "failed recording outbox failure");
             ApplicationError::Persistence("failed recording outbox failure".to_owned())
         })?;
 
-        Ok(result.rows_affected() > 0)
+        let Some(row) = row else {
+            return Err(ApplicationError::from(DomainError::Conflict(format!(
+                "outbox event '{event_id}' is not actively leased by worker '{worker_id}'"
+            ))));
+        };
+
+        let status_raw: String = row.try_get("status").map_err(|err| {
+            ApplicationError::Persistence(format!("invalid returned status: {err}"))
+        })?;
+        OutboxStatus::from_str(&status_raw).map_err(ApplicationError::from)
     }
 }
 
@@ -198,6 +259,15 @@ fn map_outbox_row(row: &PgRow) -> Result<OutboxEvent, ApplicationError> {
     let attempts: i32 = row
         .try_get("attempts")
         .map_err(|err| ApplicationError::Persistence(format!("invalid attempts: {err}")))?;
+    let max_attempts: i32 = row
+        .try_get("max_attempts")
+        .map_err(|err| ApplicationError::Persistence(format!("invalid max_attempts: {err}")))?;
+    let locked_by: Option<String> = row
+        .try_get("locked_by")
+        .map_err(|err| ApplicationError::Persistence(format!("invalid locked_by: {err}")))?;
+    let locked_until: Option<DateTime<Utc>> = row
+        .try_get("locked_until")
+        .map_err(|err| ApplicationError::Persistence(format!("invalid locked_until: {err}")))?;
     let available_at: DateTime<Utc> = row
         .try_get("available_at")
         .map_err(|err| ApplicationError::Persistence(format!("invalid available_at: {err}")))?;
@@ -219,6 +289,9 @@ fn map_outbox_row(row: &PgRow) -> Result<OutboxEvent, ApplicationError> {
         payload,
         OutboxStatus::from_str(&status_raw)?,
         attempts,
+        max_attempts,
+        locked_by,
+        locked_until,
         available_at,
         created_at,
         processed_at,

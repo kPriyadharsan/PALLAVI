@@ -163,6 +163,7 @@ impl ExtractionProvider for HttpAiWorkerClient {
                 Err(_) => ExtractionHealth {
                     configured: false,
                     available: false,
+                    status: "worker_unreachable".to_owned(),
                     provider: None,
                     model: None,
                     prompt_version: None,
@@ -172,19 +173,28 @@ impl ExtractionProvider for HttpAiWorkerClient {
             Ok(resp) => ExtractionHealth {
                 configured: false,
                 available: false,
+                status: "worker_unreachable".to_owned(),
                 provider: None,
                 model: None,
                 prompt_version: None,
                 detail: format!("extraction worker returned HTTP {}", resp.status()),
             },
-            Err(_) => ExtractionHealth {
-                configured: false,
-                available: false,
-                provider: None,
-                model: None,
-                prompt_version: None,
-                detail: "extraction service unreachable".to_owned(),
-            },
+            Err(err) => {
+                let status = if err.is_timeout() {
+                    "timeout"
+                } else {
+                    "worker_unreachable"
+                };
+                ExtractionHealth {
+                    configured: false,
+                    available: false,
+                    status: status.to_owned(),
+                    provider: None,
+                    model: None,
+                    prompt_version: None,
+                    detail: "AI worker unreachable; extraction status unverified".to_owned(),
+                }
+            }
         }
     }
 }

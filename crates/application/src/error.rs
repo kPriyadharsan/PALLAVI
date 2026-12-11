@@ -28,6 +28,9 @@ pub enum ApplicationError {
     #[error("unsupported media type: {0}")]
     UnsupportedMediaType(String),
 
+    #[error("idempotency conflict: {0}")]
+    IdempotencyConflict(String),
+
     #[error("configuration error: {0}")]
     Configuration(String),
 }

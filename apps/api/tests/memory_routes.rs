@@ -5,14 +5,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use sallavi_api::build_router;
 use sallavi_api::state::{AppState, MemoryServices};
 use sallavi_application::{
     ApplicationError, CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase,
     DependencyCheckResult, DependencyHealthState, DependencyProbe, ExtractionCandidateDto,
     ExtractionHealth, ExtractionProvider, ExtractionRequest, ExtractionResponse,
-    GetIngestionHealthUseCase, GetMemoryUseCase, IngestMemoryUseCase, ListMemoriesQuery,
-    ListMemoriesUseCase, MemoryPage, MemoryRepository, TransactionalMemoryStore,
+    GetIngestionHealthUseCase, GetMemoryUseCase, IdempotencyBeginOutcome, IdempotencyStore,
+    IngestMemoryUseCase, ListMemoriesQuery, ListMemoriesUseCase, MemoryPage, MemoryRepository,
+    TransactionalMemoryStore,
 };
 use sallavi_domain::{
     DEFAULT_MAX_DOCUMENT_BYTES, MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType,
@@ -45,6 +48,129 @@ struct InMemoryMemoryStore {
     sources: Mutex<HashMap<MemorySourceId, MemorySource>>,
     records: Mutex<HashMap<MemoryId, MemoryRecord>>,
     outbox: Mutex<Vec<OutboxEvent>>,
+}
+
+#[derive(Clone)]
+enum IdemEntry {
+    InProgress {
+        request_hash: String,
+    },
+    Completed {
+        request_hash: String,
+        status_code: u16,
+        response_body: Value,
+    },
+    Failed {
+        request_hash: String,
+    },
+}
+
+#[derive(Default)]
+struct InMemoryIdempotencyStore {
+    entries: Mutex<HashMap<(String, String), IdemEntry>>,
+}
+
+#[async_trait]
+impl IdempotencyStore for InMemoryIdempotencyStore {
+    async fn begin_request(
+        &self,
+        endpoint: &str,
+        key: &str,
+        request_hash: &str,
+    ) -> Result<IdempotencyBeginOutcome, ApplicationError> {
+        let mut guard = self.entries.lock().unwrap();
+        let map_key = (endpoint.to_owned(), key.to_owned());
+        match guard.get(&map_key).cloned() {
+            None => {
+                guard.insert(
+                    map_key,
+                    IdemEntry::InProgress {
+                        request_hash: request_hash.to_owned(),
+                    },
+                );
+                Ok(IdempotencyBeginOutcome::Acquired)
+            }
+            Some(IdemEntry::InProgress {
+                request_hash: existing,
+            }) => {
+                if existing != request_hash {
+                    return Err(ApplicationError::IdempotencyConflict(
+                        "Idempotency-Key was already used with a different request payload"
+                            .to_owned(),
+                    ));
+                }
+                Err(ApplicationError::IdempotencyConflict(
+                    "request with this Idempotency-Key is currently in progress".to_owned(),
+                ))
+            }
+            Some(IdemEntry::Completed {
+                request_hash: existing,
+                status_code,
+                response_body,
+            }) => {
+                if existing != request_hash {
+                    return Err(ApplicationError::IdempotencyConflict(
+                        "Idempotency-Key was already used with a different request payload"
+                            .to_owned(),
+                    ));
+                }
+                Ok(IdempotencyBeginOutcome::Completed {
+                    status_code,
+                    response_body,
+                })
+            }
+            Some(IdemEntry::Failed {
+                request_hash: existing,
+            }) => {
+                if existing != request_hash {
+                    return Err(ApplicationError::IdempotencyConflict(
+                        "Idempotency-Key was already used with a different request payload"
+                            .to_owned(),
+                    ));
+                }
+                guard.insert(
+                    map_key,
+                    IdemEntry::InProgress {
+                        request_hash: request_hash.to_owned(),
+                    },
+                );
+                Ok(IdempotencyBeginOutcome::Acquired)
+            }
+        }
+    }
+
+    async fn complete_request(
+        &self,
+        endpoint: &str,
+        key: &str,
+        status_code: u16,
+        response_body: &Value,
+    ) -> Result<(), ApplicationError> {
+        let mut guard = self.entries.lock().unwrap();
+        let map_key = (endpoint.to_owned(), key.to_owned());
+        let request_hash = match guard.get(&map_key) {
+            Some(IdemEntry::InProgress { request_hash }) => request_hash.clone(),
+            _ => String::new(),
+        };
+        guard.insert(
+            map_key,
+            IdemEntry::Completed {
+                request_hash,
+                status_code,
+                response_body: response_body.clone(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn fail_request(&self, endpoint: &str, key: &str) -> Result<(), ApplicationError> {
+        let mut guard = self.entries.lock().unwrap();
+        let map_key = (endpoint.to_owned(), key.to_owned());
+        if let Some(IdemEntry::InProgress { request_hash }) = guard.get(&map_key).cloned() {
+            guard.insert(map_key, IdemEntry::Failed { request_hash });
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -156,6 +282,7 @@ impl TransactionalMemoryStore for InMemoryMemoryStore {
 
 enum ExtractorBehavior {
     Deterministic,
+    SlowDeterministic,
     Unconfigured,
     Timeout,
     InvalidUpstream,
@@ -170,39 +297,11 @@ impl ExtractionProvider for MockExtractor {
         _request: ExtractionRequest,
     ) -> Result<ExtractionResponse, ApplicationError> {
         match self.0 {
-            ExtractorBehavior::Deterministic => Ok(ExtractionResponse {
-                provider: "mock".to_owned(),
-                model: "mock-v1".to_owned(),
-                prompt_version: "v1".to_owned(),
-                extracted_text_hash: None,
-                candidates: vec![
-                    ExtractionCandidateDto {
-                        content: "User is learning Rust for SALLAVI.".to_owned(),
-                        memory_type: "preference".to_owned(),
-                        importance: 0.9,
-                        confidence: 0.95,
-                        entities: vec!["Rust".to_owned(), "SALLAVI".to_owned()],
-                        tags: vec!["programming".to_owned(), "project".to_owned()],
-                    },
-                    ExtractionCandidateDto {
-                        content: "User is learning   Rust for SALLAVI.".to_owned(),
-                        memory_type: "preference".to_owned(),
-                        importance: 0.7,
-                        confidence: 0.8,
-                        entities: vec![],
-                        tags: vec![],
-                    },
-                    ExtractionCandidateDto {
-                        content: "SALLAVI uses PostgreSQL for authoritative persistence."
-                            .to_owned(),
-                        memory_type: "fact".to_owned(),
-                        importance: 0.92,
-                        confidence: 0.98,
-                        entities: vec!["PostgreSQL".to_owned()],
-                        tags: vec!["database".to_owned()],
-                    },
-                ],
-            }),
+            ExtractorBehavior::Deterministic => Ok(deterministic_extraction_response()),
+            ExtractorBehavior::SlowDeterministic => {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(deterministic_extraction_response())
+            }
             ExtractorBehavior::Unconfigured => Err(ApplicationError::ExtractionNotConfigured(
                 "extraction provider is not configured".to_owned(),
             )),
@@ -217,28 +316,89 @@ impl ExtractionProvider for MockExtractor {
 
     async fn health(&self) -> ExtractionHealth {
         match self.0 {
-            ExtractorBehavior::Deterministic => ExtractionHealth {
-                configured: true,
-                available: true,
-                provider: Some("mock".to_owned()),
-                model: Some("mock-v1".to_owned()),
-                prompt_version: Some("v1".to_owned()),
-                detail: "ready".to_owned(),
-            },
-            _ => ExtractionHealth {
+            ExtractorBehavior::Deterministic | ExtractorBehavior::SlowDeterministic => {
+                ExtractionHealth {
+                    configured: true,
+                    available: true,
+                    status: "reachable".to_owned(),
+                    provider: Some("mock".to_owned()),
+                    model: Some("mock-v1".to_owned()),
+                    prompt_version: Some("v2".to_owned()),
+                    detail: "ready".to_owned(),
+                }
+            }
+            ExtractorBehavior::Unconfigured => ExtractionHealth {
                 configured: false,
                 available: false,
+                status: "unconfigured".to_owned(),
                 provider: None,
                 model: None,
-                prompt_version: Some("v1".to_owned()),
+                prompt_version: Some("v2".to_owned()),
                 detail: "not configured".to_owned(),
+            },
+            ExtractorBehavior::Timeout => ExtractionHealth {
+                configured: true,
+                available: false,
+                status: "timeout".to_owned(),
+                provider: Some("mock".to_owned()),
+                model: Some("mock-v1".to_owned()),
+                prompt_version: Some("v2".to_owned()),
+                detail: "upstream connectivity check timed out".to_owned(),
+            },
+            ExtractorBehavior::InvalidUpstream => ExtractionHealth {
+                configured: true,
+                available: false,
+                status: "unreachable".to_owned(),
+                provider: Some("mock".to_owned()),
+                model: Some("mock-v1".to_owned()),
+                prompt_version: Some("v2".to_owned()),
+                detail: "upstream unreachable".to_owned(),
             },
         }
     }
 }
 
-fn build_app(behavior: ExtractorBehavior) -> (axum::Router, Arc<InMemoryMemoryStore>) {
+fn deterministic_extraction_response() -> ExtractionResponse {
+    ExtractionResponse {
+        provider: "mock".to_owned(),
+        model: "mock-v1".to_owned(),
+        prompt_version: "v2".to_owned(),
+        extracted_text_hash: None,
+        candidates: vec![
+            ExtractionCandidateDto {
+                content: "User is learning Rust for SALLAVI.".to_owned(),
+                memory_type: "preference".to_owned(),
+                importance: 0.9,
+                confidence: 0.95,
+                entities: vec!["Rust".to_owned(), "SALLAVI".to_owned()],
+                tags: vec!["programming".to_owned(), "project".to_owned()],
+            },
+            ExtractionCandidateDto {
+                content: "User is learning   Rust for SALLAVI.".to_owned(),
+                memory_type: "preference".to_owned(),
+                importance: 0.7,
+                confidence: 0.8,
+                entities: vec![],
+                tags: vec![],
+            },
+            ExtractionCandidateDto {
+                content: "SALLAVI uses PostgreSQL for authoritative persistence.".to_owned(),
+                memory_type: "fact".to_owned(),
+                importance: 0.92,
+                confidence: 0.98,
+                entities: vec!["PostgreSQL".to_owned()],
+                tags: vec!["database".to_owned()],
+            },
+        ],
+    }
+}
+
+fn build_app_with_limit(
+    behavior: ExtractorBehavior,
+    max_document_bytes: usize,
+) -> (axum::Router, Arc<InMemoryMemoryStore>) {
     let store = Arc::new(InMemoryMemoryStore::default());
+    let idem = Arc::new(InMemoryIdempotencyStore::default());
     let extractor: Arc<dyn ExtractionProvider> = Arc::new(MockExtractor(behavior));
 
     let readiness = Arc::new(CheckReadinessUseCase::new(vec![
@@ -250,12 +410,14 @@ fn build_app(behavior: ExtractorBehavior) -> (axum::Router, Arc<InMemoryMemorySt
         ingest: Arc::new(IngestMemoryUseCase::new(
             extractor.clone(),
             store.clone(),
-            DEFAULT_MAX_DOCUMENT_BYTES,
+            max_document_bytes,
         )),
         get: Arc::new(GetMemoryUseCase::new(store.clone())),
         list: Arc::new(ListMemoriesUseCase::new(store.clone())),
         delete: Arc::new(DeleteMemoryUseCase::new(store.clone(), store.clone())),
         ingestion_health: Arc::new(GetIngestionHealthUseCase::new(extractor)),
+        idempotency: Some(idem),
+        max_document_bytes,
     };
 
     let state = AppState::with_memory_services(readiness, memory_services);
@@ -264,6 +426,10 @@ fn build_app(behavior: ExtractorBehavior) -> (axum::Router, Arc<InMemoryMemorySt
     };
     let router = build_router(state, &cors, Duration::from_secs(5)).expect("router builds");
     (router, store)
+}
+
+fn build_app(behavior: ExtractorBehavior) -> (axum::Router, Arc<InMemoryMemoryStore>) {
+    build_app_with_limit(behavior, DEFAULT_MAX_DOCUMENT_BYTES)
 }
 
 async fn json_body(response: axum::response::Response) -> Value {
@@ -280,11 +446,25 @@ fn json_request(method: Method, uri: &str, payload: &Value) -> Request<Body> {
         .unwrap()
 }
 
+fn json_request_with_idempotency(
+    method: Method,
+    uri: &str,
+    payload: &Value,
+    key: &str,
+) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("idempotency-key", key)
+        .body(Body::from(payload.to_string()))
+        .unwrap()
+}
+
 #[tokio::test]
 async fn manual_create_get_list_and_delete_workflow() {
     let (app, store) = build_app(ExtractorBehavior::Unconfigured);
 
-    // 1. Create manual memory even when AI extraction is unconfigured
     let create_res = app
         .clone()
         .oneshot(json_request(
@@ -306,7 +486,6 @@ async fn manual_create_get_list_and_delete_workflow() {
     let memory_id = created["memory"]["id"].as_str().unwrap().to_owned();
     assert_eq!(created["memory"]["memory_type"], "preference");
 
-    // 2. Retrieve memory by ID
     let get_res = app
         .clone()
         .oneshot(
@@ -322,7 +501,6 @@ async fn manual_create_get_list_and_delete_workflow() {
     let fetched = json_body(get_res).await;
     assert_eq!(fetched["id"], memory_id);
 
-    // 3. List filtered memories
     let list_res = app
         .clone()
         .oneshot(
@@ -339,7 +517,6 @@ async fn manual_create_get_list_and_delete_workflow() {
     assert_eq!(listed["total"], 1);
     assert_eq!(listed["items"][0]["id"], memory_id);
 
-    // 4. Delete memory and verify deletion outbox event
     let del_res = app
         .clone()
         .oneshot(
@@ -362,7 +539,6 @@ async fn manual_create_get_list_and_delete_workflow() {
         assert_eq!(outbox[1].event_type, OutboxEventType::MemoryDeleted);
     }
 
-    // 5. Subsequent GET returns 404
     let missing_res = app
         .oneshot(
             Request::builder()
@@ -400,7 +576,7 @@ async fn ingest_memories_extracts_deduplicates_and_persists_with_source() {
     assert_eq!(body["memories"].as_array().unwrap().len(), 2);
     assert_eq!(body["outbox_event_ids"].as_array().unwrap().len(), 2);
     assert_eq!(body["extraction_provider"], "mock");
-    assert_eq!(body["prompt_version"], "v1");
+    assert_eq!(body["prompt_version"], "v2");
 
     let source_id = body["source_id"].as_str().unwrap();
     for mem in body["memories"].as_array().unwrap() {
@@ -408,6 +584,164 @@ async fn ingest_memories_extracts_deduplicates_and_persists_with_source() {
     }
     assert_eq!(store.sources.lock().unwrap().len(), 1);
     assert_eq!(store.records.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn repeated_idempotency_key_returns_cached_result_without_duplicates() {
+    let (app, store) = build_app(ExtractorBehavior::Deterministic);
+    let payload = json!({
+        "content": "I am learning Rust for SALLAVI.",
+        "source_type": "manual",
+        "source_title": "Note"
+    });
+
+    let first = app
+        .clone()
+        .oneshot(json_request_with_idempotency(
+            Method::POST,
+            "/api/v1/memories/ingest",
+            &payload,
+            "req-key-001",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first_body = json_body(first).await;
+
+    let second = app
+        .clone()
+        .oneshot(json_request_with_idempotency(
+            Method::POST,
+            "/api/v1/memories/ingest",
+            &payload,
+            "req-key-001",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::CREATED);
+    let second_body = json_body(second).await;
+    assert_eq!(first_body, second_body);
+    assert_eq!(store.records.lock().unwrap().len(), 2);
+    assert_eq!(store.outbox.lock().unwrap().len(), 2);
+
+    // Same key with a DIFFERENT payload must be rejected with 409 Conflict
+    let conflict = app
+        .clone()
+        .oneshot(json_request_with_idempotency(
+            Method::POST,
+            "/api/v1/memories/ingest",
+            &json!({ "content": "Different content", "source_type": "manual" }),
+            "req-key-001",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    // Different legitimate request with identical content is NOT globally deduplicated
+    let distinct_req = app
+        .oneshot(json_request_with_idempotency(
+            Method::POST,
+            "/api/v1/memories/ingest",
+            &payload,
+            "req-key-002",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(distinct_req.status(), StatusCode::CREATED);
+    assert_eq!(store.records.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn concurrent_duplicate_requests_with_same_idempotency_key_prevent_double_writes() {
+    let (app, store) = build_app(ExtractorBehavior::SlowDeterministic);
+    let payload = json!({
+        "content": "Concurrent ingestion request.",
+        "source_type": "manual"
+    });
+
+    let req1 = json_request_with_idempotency(
+        Method::POST,
+        "/api/v1/memories/ingest",
+        &payload,
+        "concurrent-key-1",
+    );
+    let req2 = json_request_with_idempotency(
+        Method::POST,
+        "/api/v1/memories/ingest",
+        &payload,
+        "concurrent-key-1",
+    );
+
+    let (resp_first, resp_second) = tokio::join!(app.clone().oneshot(req1), app.oneshot(req2));
+    let s1 = resp_first.unwrap().status();
+    let s2 = resp_second.unwrap().status();
+
+    assert!(
+        (s1 == StatusCode::CREATED && s2 == StatusCode::CONFLICT)
+            || (s1 == StatusCode::CONFLICT && s2 == StatusCode::CREATED),
+        "expected one 201 and one 409 conflict, got {s1} and {s2}"
+    );
+    assert_eq!(store.records.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn enforces_configured_content_and_base64_limits_and_http_body_limit() {
+    let (app, _store) = build_app_with_limit(ExtractorBehavior::Deterministic, 64);
+
+    // Exact 64-byte text passes
+    let ok_res = app
+        .clone()
+        .oneshot(json_request(
+            Method::POST,
+            "/api/v1/memories/ingest",
+            &json!({ "content": "a".repeat(64), "source_type": "manual" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), StatusCode::CREATED);
+
+    // 65-byte text fails with 400
+    let over_text = app
+        .clone()
+        .oneshot(json_request(
+            Method::POST,
+            "/api/v1/memories/ingest",
+            &json!({ "content": "a".repeat(65), "source_type": "manual" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(over_text.status(), StatusCode::BAD_REQUEST);
+
+    // Oversized base64 document (65 raw bytes -> 88 base64 chars > 88? Wait: 64 bytes -> 88 b64 chars, 65 bytes -> 88 b64 chars or 67 bytes -> 92 b64 chars)
+    let over_b64 = BASE64_STANDARD.encode(vec![b'x'; 67]);
+    let b64_res = app
+        .clone()
+        .oneshot(json_request(
+            Method::POST,
+            "/api/v1/memories/ingest",
+            &json!({
+                "document": {
+                    "filename": "big.txt",
+                    "content_type": "text/plain",
+                    "content_base64": over_b64
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(b64_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Huge HTTP body exceeding DefaultBodyLimit (64-byte doc limit -> ~16 KiB HTTP cap) rejected before parsing
+    let huge_body = json!({ "content": "x".repeat(32 * 1024), "source_type": "manual" });
+    let huge_res = app
+        .oneshot(json_request(
+            Method::POST,
+            "/api/v1/memories/ingest",
+            &huge_body,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(huge_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 #[tokio::test]
@@ -506,6 +840,7 @@ async fn ingestion_health_and_openapi_include_milestone_02_routes() {
     let health = json_body(health_res).await;
     assert_eq!(health["configured"], true);
     assert_eq!(health["available"], true);
+    assert_eq!(health["status"], "reachable");
 
     let spec_res = app
         .oneshot(

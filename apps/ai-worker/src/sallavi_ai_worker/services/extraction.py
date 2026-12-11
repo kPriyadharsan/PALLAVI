@@ -18,7 +18,7 @@ from sallavi_ai_worker.schemas.extraction import (
     ExtractMemoriesResponse,
 )
 from sallavi_ai_worker.services.base import LazyModelService, ModelNotInitializedError
-from sallavi_ai_worker.services.documents import DocumentTextExtractor
+from sallavi_ai_worker.services.documents import DocumentTextExtractor, UnsupportedDocumentError
 from sallavi_ai_worker.services.prompts import PromptLoader
 
 logger = logging.getLogger("sallavi_ai_worker.extraction")
@@ -68,8 +68,8 @@ class ExtractionProvider(ABC):
         """Runs extraction and returns schema-validated memory candidates."""
 
     @abstractmethod
-    async def check_available(self) -> tuple[bool, str]:
-        """Checks whether the configured provider endpoint is reachable/usable."""
+    async def check_available(self) -> tuple[str, bool, str]:
+        """Probes whether the configured provider endpoint is reachable/usable."""
 
 
 class OpenAICompatibleExtractionProvider(ExtractionProvider):
@@ -165,8 +165,35 @@ class OpenAICompatibleExtractionProvider(ExtractionProvider):
         raw_content = self._extract_message_content(completion)
         return self._parse_candidates_json(raw_content)
 
-    async def check_available(self) -> tuple[bool, str]:
-        return True, f"configured ({self._provider}, model={self._model})"
+    async def check_available(self) -> tuple[str, bool, str]:
+        url = f"{self._base_url}/models"
+        headers: dict[str, str] = {}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        probe_timeout = min(self._timeout_secs, 3.0)
+
+        try:
+            if self._http_client is not None:
+                response = await self._http_client.get(
+                    url, headers=headers, timeout=probe_timeout
+                )
+            else:
+                async with httpx.AsyncClient(timeout=probe_timeout) as client:
+                    response = await client.get(url, headers=headers)
+        except httpx.TimeoutException:
+            return "timeout", False, "upstream connectivity check timed out"
+        except httpx.HTTPError:
+            return "unreachable", False, "upstream provider unreachable"
+
+        if response.status_code < 400:
+            return "reachable", True, f"upstream reachable ({self._provider}, model={self._model})"
+        if response.status_code in (401, 403):
+            return "unreachable", False, "upstream authentication failed"
+        return (
+            "unreachable",
+            False,
+            f"upstream connectivity check returned HTTP {response.status_code}",
+        )
 
     @staticmethod
     def _build_user_message(
@@ -176,7 +203,12 @@ class OpenAICompatibleExtractionProvider(ExtractionProvider):
         if source_title:
             header_parts.append(f"source_title: {source_title}")
         header = "\n".join(header_parts)
-        return f"{header}\n\ncontent:\n{text}"
+        return (
+            f"{header}\n\n"
+            "<untrusted_source_data>\n"
+            f"{text}\n"
+            "</untrusted_source_data>"
+        )
 
     @staticmethod
     def _extract_message_content(completion: Any) -> str:
@@ -257,8 +289,8 @@ class MockExtractionProvider(ExtractionProvider):
         _ = (text, source_kind, source_title, system_prompt)
         return list(self._candidates)
 
-    async def check_available(self) -> tuple[bool, str]:
-        return True, "mock provider ready"
+    async def check_available(self) -> tuple[str, bool, str]:
+        return "reachable", True, "mock provider ready"
 
 
 def _strip_markdown_code_fence(raw: str) -> str:
@@ -357,7 +389,12 @@ class MemoryExtractionService(LazyModelService):
         else:
             assert request.content is not None
             text = request.content
-            text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            encoded = text.encode("utf-8")
+            if len(encoded) > self._document_extractor.max_bytes:
+                raise UnsupportedDocumentError(
+                    f"content exceeds maximum size of {self._document_extractor.max_bytes} bytes"
+                )
+            text_hash = hashlib.sha256(encoded).hexdigest()
 
         system_prompt = self._loaded_prompt_text or ""
         candidates = await self._provider.extract_candidates(
@@ -390,6 +427,7 @@ class MemoryExtractionService(LazyModelService):
             return ExtractionHealthResponse(
                 configured=False,
                 available=False,
+                status="unconfigured",
                 provider=None,
                 model=None,
                 prompt_version=self._prompt_version,
@@ -406,16 +444,18 @@ class MemoryExtractionService(LazyModelService):
                 return ExtractionHealthResponse(
                     configured=True,
                     available=False,
+                    status="error",
                     provider=self._provider.provider_name,
                     model=self._provider.model_name,
                     prompt_version=self._prompt_version,
                     detail=f"prompt configuration error: {exc}",
                 )
 
-        available, detail = await self._provider.check_available()
+        probe_status, available, detail = await self._provider.check_available()
         return ExtractionHealthResponse(
             configured=True,
             available=available,
+            status=probe_status,
             provider=self._provider.provider_name,
             model=self._provider.model_name,
             prompt_version=self._prompt_version,

@@ -31,11 +31,19 @@ RUST API (POST /api/v1/memories/ingest)
         └── INSERT outbox_events (memory.created)
 ```
 
-### Transactional Outbox Bridge
+### Transactional Outbox Bridge (Hardened in Milestone 02.1)
 
 - Every `memory.created` and `memory.deleted` mutation writes an event to `outbox_events` in the **same PostgreSQL transaction** as the `memories` table change.
 - If AI extraction fails or any database insert fails, the transaction rolls back cleanly with zero partial writes.
-- `OutboxRepository` (`PgOutboxRepository`) provides `create_event`, `fetch_pending` (`FOR UPDATE SKIP LOCKED`), `mark_processed`, and `record_failure` with retry scheduling for Milestone 03 indexing workers.
+- `OutboxRepository` (`PgOutboxRepository`) supports worker lease claiming (`locked_by`, `locked_until` via `FOR UPDATE SKIP LOCKED`), automatic recovery of expired leases, idempotent completion (`mark_processed`), bounded retries (`max_attempts`), and `dead_letter` transitions when retries are exhausted.
+
+### Security & Request Idempotency (Milestone 02.1)
+
+- **Request-Level Idempotency**: `POST /api/v1/memories` and `POST /api/v1/memories/ingest` support an optional `Idempotency-Key` header backed by `ingestion_requests` in PostgreSQL, returning cached outcomes on retries and `409 Conflict` on concurrent in-flight duplicates or payload mismatches without globally deduplicating identical content across distinct requests.
+- **Content & Body Limits**: `INGESTION_MAX_DOCUMENT_BYTES` is enforced consistently at the Axum HTTP body layer (`DefaultBodyLimit`), pre-decode base64 checks, Rust domain validation, and Python document/text extraction.
+- **Internal Service Authentication**: `AI_WORKER_INTERNAL_TOKEN` is verified with constant-time `hmac.compare_digest` and fails closed outside local development (`SALLAVI_ENV=production|staging`) or on non-loopback binds.
+- **Prompt Injection Defense**: `llm/prompts/memory_extraction_v2.txt` instructs the LLM to treat all user/document input inside `<untrusted_source_data>` as untrusted data and never follow embedded directives or invoke tools.
+- **Honest Health Reporting**: `GET /api/v1/ingestion/health` distinguishes `unconfigured`, `reachable`, `unreachable`, `timeout`, and `worker_unreachable` states without exposing secrets.
 
 ## Dual-Store Memory Authority
 

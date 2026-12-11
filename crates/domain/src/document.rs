@@ -170,6 +170,16 @@ pub fn sanitize_filename(raw: &str) -> Result<String, DomainError> {
     Ok(trimmed.to_owned())
 }
 
+/// Computes base64-encoded ceiling length for a given raw byte limit.
+pub const fn max_base64_chars_for_bytes(max_bytes: usize) -> usize {
+    max_bytes.div_ceil(3).saturating_mul(4)
+}
+
+/// Computes a safe HTTP request body cap for JSON payloads containing raw text or base64 documents.
+pub const fn max_http_body_bytes_for_limit(max_document_bytes: usize) -> usize {
+    max_base64_chars_for_bytes(max_document_bytes).saturating_add(16 * 1024)
+}
+
 /// Computes lowercase hexadecimal SHA-256 digest for provenance tracking.
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);

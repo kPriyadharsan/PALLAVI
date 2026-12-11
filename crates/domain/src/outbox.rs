@@ -11,6 +11,9 @@ use crate::memory::{MemoryId, MemoryRecord};
 use crate::source::MemorySourceId;
 use crate::validation::validate_metadata_object;
 
+/// Default maximum retry attempts before an outbox event moves to `dead_letter`.
+pub const DEFAULT_OUTBOX_MAX_ATTEMPTS: i32 = 5;
+
 /// Strongly typed identifier for a durable transactional outbox event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -128,6 +131,7 @@ pub enum OutboxStatus {
     Processing,
     Processed,
     Failed,
+    DeadLetter,
 }
 
 impl OutboxStatus {
@@ -137,6 +141,7 @@ impl OutboxStatus {
             Self::Processing => "processing",
             Self::Processed => "processed",
             Self::Failed => "failed",
+            Self::DeadLetter => "dead_letter",
         }
     }
 }
@@ -156,6 +161,7 @@ impl FromStr for OutboxStatus {
             "processing" => Ok(Self::Processing),
             "processed" => Ok(Self::Processed),
             "failed" => Ok(Self::Failed),
+            "dead_letter" => Ok(Self::DeadLetter),
             other => Err(DomainError::Validation(format!(
                 "unsupported outbox status '{other}'"
             ))),
@@ -173,6 +179,9 @@ pub struct OutboxEvent {
     pub payload: Value,
     pub status: OutboxStatus,
     pub attempts: i32,
+    pub max_attempts: i32,
+    pub locked_by: Option<String>,
+    pub locked_until: Option<DateTime<Utc>>,
     pub available_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
     pub processed_at: Option<DateTime<Utc>>,
@@ -198,6 +207,9 @@ impl OutboxEvent {
             }),
             status: OutboxStatus::Pending,
             attempts: 0,
+            max_attempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
+            locked_by: None,
+            locked_until: None,
             available_at: now,
             created_at: now,
             processed_at: None,
@@ -221,6 +233,9 @@ impl OutboxEvent {
             }),
             status: OutboxStatus::Pending,
             attempts: 0,
+            max_attempts: DEFAULT_OUTBOX_MAX_ATTEMPTS,
+            locked_by: None,
+            locked_until: None,
             available_at: now,
             created_at: now,
             processed_at: None,
@@ -238,6 +253,9 @@ impl OutboxEvent {
         payload: Value,
         status: OutboxStatus,
         attempts: i32,
+        max_attempts: i32,
+        locked_by: Option<String>,
+        locked_until: Option<DateTime<Utc>>,
         available_at: DateTime<Utc>,
         created_at: DateTime<Utc>,
         processed_at: Option<DateTime<Utc>>,
@@ -248,6 +266,11 @@ impl OutboxEvent {
                 "outbox event attempts cannot be negative".to_owned(),
             ));
         }
+        if max_attempts < 1 {
+            return Err(DomainError::Validation(
+                "outbox event max_attempts must be at least 1".to_owned(),
+            ));
+        }
         Ok(Self {
             id,
             aggregate_type,
@@ -256,6 +279,9 @@ impl OutboxEvent {
             payload: validate_metadata_object(payload)?,
             status,
             attempts,
+            max_attempts,
+            locked_by,
+            locked_until,
             available_at,
             created_at,
             processed_at,
@@ -289,9 +315,16 @@ mod tests {
         assert_eq!(created_event.aggregate_id, memory.id.as_uuid());
         assert_eq!(created_event.status, OutboxStatus::Pending);
         assert_eq!(created_event.attempts, 0);
+        assert_eq!(created_event.max_attempts, DEFAULT_OUTBOX_MAX_ATTEMPTS);
+        assert!(created_event.locked_by.is_none());
+        assert!(created_event.locked_until.is_none());
 
         let deleted_event = OutboxEvent::memory_deleted(memory.id, None);
         assert_eq!(deleted_event.event_type, OutboxEventType::MemoryDeleted);
         assert_eq!(deleted_event.aggregate_id, memory.id.as_uuid());
+        assert_eq!(
+            OutboxStatus::from_str("dead_letter").unwrap(),
+            OutboxStatus::DeadLetter
+        );
     }
 }

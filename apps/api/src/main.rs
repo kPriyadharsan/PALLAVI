@@ -7,9 +7,9 @@ use sallavi_application::{
     IngestMemoryUseCase, ListMemoriesUseCase,
 };
 use sallavi_infrastructure::{
-    AppConfig, HttpAiWorkerClient, PgHealthProbe, PgMemoryRepository, PgTransactionalMemoryStore,
-    QdrantHealthProbe, QdrantVectorStore, connect_pool, connect_pool_lazy, init_tracing,
-    run_migrations,
+    AppConfig, HttpAiWorkerClient, PgHealthProbe, PgIdempotencyStore, PgMemoryRepository,
+    PgTransactionalMemoryStore, QdrantHealthProbe, QdrantVectorStore, connect_pool,
+    connect_pool_lazy, init_tracing, run_migrations,
 };
 use tokio::net::TcpListener;
 
@@ -65,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
     );
     let memory_repo = Arc::new(PgMemoryRepository::new(pg_pool.clone()));
     let transactional_store = Arc::new(PgTransactionalMemoryStore::new(pg_pool.clone()));
+    let idempotency_store = Arc::new(PgIdempotencyStore::new(pg_pool.clone()));
 
     let memory_services = MemoryServices {
         create_manual: Arc::new(CreateManualMemoryUseCase::new(transactional_store.clone())),
@@ -77,6 +78,8 @@ async fn main() -> anyhow::Result<()> {
         list: Arc::new(ListMemoriesUseCase::new(memory_repo.clone())),
         delete: Arc::new(DeleteMemoryUseCase::new(memory_repo, transactional_store)),
         ingestion_health: Arc::new(GetIngestionHealthUseCase::new(ai_worker)),
+        idempotency: Some(idempotency_store),
+        max_document_bytes: config.ingestion.max_document_bytes,
     };
 
     let probes: Vec<Arc<dyn DependencyProbe>> = vec![

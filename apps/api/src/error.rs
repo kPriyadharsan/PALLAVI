@@ -101,6 +101,9 @@ impl From<ApplicationError> for ApiError {
                 "unsupported_media_type",
                 msg,
             ),
+            ApplicationError::IdempotencyConflict(msg) => {
+                Self::new(StatusCode::CONFLICT, "idempotency_conflict", msg)
+            }
             ApplicationError::ExternalService(ref msg) => {
                 tracing::error!(error = %msg, "external service error handled by API");
                 Self::new(

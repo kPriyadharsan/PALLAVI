@@ -1,10 +1,11 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sallavi_domain::{
     MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType, OutboxEvent, OutboxEventId,
-    SourceKind, validate_collection_name,
+    OutboxStatus, SourceKind, validate_collection_name,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,16 +91,60 @@ pub trait MemorySourceRepository: Send + Sync {
 pub trait OutboxRepository: Send + Sync {
     async fn create_event(&self, event: &OutboxEvent) -> Result<(), ApplicationError>;
 
-    async fn fetch_pending(&self, limit: u32) -> Result<Vec<OutboxEvent>, ApplicationError>;
+    /// Atomically claims up to `limit` due or expired-lease events for `worker_id`.
+    async fn claim_pending(
+        &self,
+        worker_id: &str,
+        lease_duration: Duration,
+        limit: u32,
+    ) -> Result<Vec<OutboxEvent>, ApplicationError>;
 
-    async fn mark_processed(&self, event_id: OutboxEventId) -> Result<bool, ApplicationError>;
+    /// Idempotently marks an event processed and clears lease ownership.
+    async fn mark_processed(
+        &self,
+        event_id: OutboxEventId,
+        worker_id: &str,
+    ) -> Result<bool, ApplicationError>;
 
+    /// Records a worker failure, clears lease ownership, and transitions to `failed` or `dead_letter`.
     async fn record_failure(
         &self,
         event_id: OutboxEventId,
+        worker_id: &str,
         error: &str,
         retry_at: DateTime<Utc>,
-    ) -> Result<bool, ApplicationError>;
+    ) -> Result<OutboxStatus, ApplicationError>;
+}
+
+/// Outcome of beginning an idempotent HTTP request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotencyBeginOutcome {
+    Acquired,
+    Completed {
+        status_code: u16,
+        response_body: Value,
+    },
+}
+
+/// Request-level idempotency store preventing duplicate writes on retries or concurrent duplicates.
+#[async_trait]
+pub trait IdempotencyStore: Send + Sync {
+    async fn begin_request(
+        &self,
+        endpoint: &str,
+        key: &str,
+        request_hash: &str,
+    ) -> Result<IdempotencyBeginOutcome, ApplicationError>;
+
+    async fn complete_request(
+        &self,
+        endpoint: &str,
+        key: &str,
+        status_code: u16,
+        response_body: &Value,
+    ) -> Result<(), ApplicationError>;
+
+    async fn fail_request(&self, endpoint: &str, key: &str) -> Result<(), ApplicationError>;
 }
 
 /// Atomic unit-of-work contract ensuring sources, memories, and outbox events commit together.
@@ -175,6 +220,7 @@ pub struct ExtractionResponse {
 pub struct ExtractionHealth {
     pub configured: bool,
     pub available: bool,
+    pub status: String,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub prompt_version: Option<String>,

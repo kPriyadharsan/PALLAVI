@@ -15,7 +15,8 @@ pub use candidate::{
     DeduplicatedBatch, MemoryCandidate, NewMemoryCandidate, deduplicate_candidates,
 };
 pub use document::{
-    DEFAULT_MAX_DOCUMENT_BYTES, DocumentMediaType, ValidatedDocument, sanitize_filename, sha256_hex,
+    DEFAULT_MAX_DOCUMENT_BYTES, DocumentMediaType, ValidatedDocument, max_base64_chars_for_bytes,
+    max_http_body_bytes_for_limit, sanitize_filename, sha256_hex,
 };
 pub use error::DomainError;
 pub use memory::{

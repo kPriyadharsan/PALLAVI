@@ -1,3 +1,4 @@
+pub mod idempotency;
 pub mod outbox;
 
 use std::str::FromStr;
@@ -21,6 +22,7 @@ use uuid::Uuid;
 use crate::config::DatabaseConfig;
 use crate::postgres::outbox::insert_outbox_event_tx;
 
+pub use idempotency::PgIdempotencyStore;
 pub use outbox::PgOutboxRepository;
 
 /// Establishes an eager PostgreSQL connection pool with explicit sizing and timeouts.

@@ -3,13 +3,15 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_LOCAL_ENVS = {"development", "dev", "local"}
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 def _default_prompts_dir() -> str:
     """Resolves the repository `llm/prompts` directory relative to this module."""
-    # .../apps/ai-worker/src/sallavi_ai_worker/config.py -> repo root is 5 parents up
     candidate = Path(__file__).resolve().parents[4] / "llm" / "prompts"
     return str(candidate)
 
@@ -39,7 +41,7 @@ class WorkerSettings(BaseSettings):
     lazy_load_models: bool = Field(default=True, alias="AI_LAZY_LOAD_MODELS")
     dense_embedding_dimension: int = Field(default=1024, ge=1, alias="QDRANT_DENSE_VECTOR_SIZE")
 
-    # Milestone 02 Extraction Engine Configuration
+    # Milestone 02/02.1 Extraction Engine Configuration
     extraction_provider: str | None = Field(default=None, alias="SALLAVI_EXTRACTION_PROVIDER")
     extraction_base_url: str | None = Field(default=None, alias="SALLAVI_EXTRACTION_BASE_URL")
     extraction_api_key: SecretStr | None = Field(
@@ -53,12 +55,16 @@ class WorkerSettings(BaseSettings):
         default=30.0, gt=0.0, le=300.0, alias="SALLAVI_EXTRACTION_TIMEOUT_SECS"
     )
     extraction_prompt_version: str = Field(
-        default="v1", alias="SALLAVI_EXTRACTION_PROMPT_VERSION"
+        default="v2", alias="SALLAVI_EXTRACTION_PROMPT_VERSION"
     )
     prompts_dir: str = Field(default_factory=_default_prompts_dir, alias="SALLAVI_PROMPTS_DIR")
     max_document_bytes: int = Field(
-        default=2 * 1024 * 1024, ge=1024, alias="INGESTION_MAX_DOCUMENT_BYTES"
+        default=2 * 1024 * 1024, ge=1, alias="INGESTION_MAX_DOCUMENT_BYTES"
     )
+
+    def is_local_dev(self) -> bool:
+        """Returns True only in local development environments."""
+        return self.sallavi_env.strip().lower() in _LOCAL_ENVS
 
     @field_validator("cors_allowed_origins")
     @classmethod
@@ -93,6 +99,18 @@ class WorkerSettings(BaseSettings):
         if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
             raise ValueError("SALLAVI_EXTRACTION_BASE_URL must start with http:// or https://")
         return cleaned
+
+    @model_validator(mode="after")
+    def enforce_internal_auth_security(self) -> "WorkerSettings":
+        if not self.is_local_dev() and self.internal_token is None:
+            raise ValueError(
+                "AI_WORKER_INTERNAL_TOKEN is required outside local development"
+            )
+        if self.host.strip().lower() not in _LOOPBACK_HOSTS and self.internal_token is None:
+            raise ValueError(
+                "AI_WORKER_INTERNAL_TOKEN is required when binding AI worker to a non-loopback host"
+            )
+        return self
 
     def parsed_cors_origins(self) -> list[str]:
         """Returns validated allowed CORS origins as a list."""

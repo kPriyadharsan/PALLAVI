@@ -5,9 +5,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use sallavi_domain::{
-    DEFAULT_MAX_DOCUMENT_BYTES, DomainError, MemoryCandidate, MemoryId, MemoryRecord, MemorySource,
-    MemorySourceId, MemoryType, NewMemoryCandidate, NewMemoryRecord, NewMemorySource, OutboxEvent,
-    OutboxEventId, SourceKind, ValidatedDocument, deduplicate_candidates, sha256_hex,
+    DomainError, MemoryCandidate, MemoryId, MemoryRecord, MemorySource, MemorySourceId, MemoryType,
+    NewMemoryCandidate, NewMemoryRecord, NewMemorySource, OutboxEvent, OutboxEventId, SourceKind,
+    ValidatedDocument, deduplicate_candidates, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -273,7 +273,7 @@ impl IngestMemoryUseCase {
         Self {
             extractor,
             store,
-            max_document_bytes: max_document_bytes.max(1024),
+            max_document_bytes,
         }
     }
 
@@ -350,10 +350,11 @@ impl IngestMemoryUseCase {
                         "content cannot be empty".to_owned(),
                     )));
                 }
-                if trimmed.len() > self.max_document_bytes.max(DEFAULT_MAX_DOCUMENT_BYTES) {
-                    return Err(ApplicationError::from(DomainError::Validation(
-                        "content exceeds maximum permitted size".to_owned(),
-                    )));
+                if trimmed.len() > self.max_document_bytes {
+                    return Err(ApplicationError::from(DomainError::Validation(format!(
+                        "content exceeds maximum permitted size of {} bytes",
+                        self.max_document_bytes
+                    ))));
                 }
                 let hash = sha256_hex(trimmed.as_bytes());
                 (Some(trimmed), None, hash)
@@ -630,7 +631,7 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use sallavi_domain::OutboxEventType;
+    use sallavi_domain::{DEFAULT_MAX_DOCUMENT_BYTES, OutboxEventType};
     use serde_json::json;
 
     use super::*;
@@ -901,9 +902,16 @@ mod tests {
         }
 
         async fn health(&self) -> ExtractionHealth {
+            let available = !matches!(self.mode, StubExtractorMode::Unavailable);
             ExtractionHealth {
                 configured: true,
-                available: !matches!(self.mode, StubExtractorMode::Unavailable),
+                available,
+                status: if available {
+                    "reachable"
+                } else {
+                    "unreachable"
+                }
+                .to_owned(),
                 provider: Some("mock".to_owned()),
                 model: Some("mock-v1".to_owned()),
                 prompt_version: Some("v1".to_owned()),
@@ -1173,5 +1181,42 @@ mod tests {
         assert_eq!(outbox[0].event_type, OutboxEventType::MemoryCreated);
         assert_eq!(outbox[1].event_type, OutboxEventType::MemoryDeleted);
         assert_eq!(outbox[1].id, delete_event_id);
+    }
+
+    #[tokio::test]
+    async fn enforces_configured_content_size_boundary_without_override() {
+        let store = Arc::new(InMemoryStore::default());
+        let extractor = Arc::new(StubExtractor {
+            mode: StubExtractorMode::Deterministic,
+        });
+        let use_case = IngestMemoryUseCase::new(extractor, store.clone(), 64);
+
+        let ok_res = use_case
+            .execute(IngestMemoryInput {
+                content: Some("a".repeat(64)),
+                document: None,
+                source_type: SourceKind::Manual,
+                source_title: None,
+                external_ref: None,
+                metadata: Value::Null,
+            })
+            .await;
+        assert!(ok_res.is_ok());
+
+        let err = use_case
+            .execute(IngestMemoryInput {
+                content: Some("a".repeat(65)),
+                document: None,
+                source_type: SourceKind::Manual,
+                source_title: None,
+                external_ref: None,
+                metadata: Value::Null,
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ApplicationError::Domain(DomainError::Validation(_))
+        ));
     }
 }

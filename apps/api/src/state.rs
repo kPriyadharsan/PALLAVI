@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use sallavi_application::{
     CheckReadinessUseCase, CreateManualMemoryUseCase, DeleteMemoryUseCase,
-    GetIngestionHealthUseCase, GetMemoryUseCase, IngestMemoryUseCase, ListMemoriesUseCase,
+    GetIngestionHealthUseCase, GetMemoryUseCase, IdempotencyStore, IngestMemoryUseCase,
+    ListMemoriesUseCase,
 };
+use sallavi_domain::DEFAULT_MAX_DOCUMENT_BYTES;
 
 /// Container for memory and ingestion use cases injected into HTTP handlers.
 #[derive(Clone)]
@@ -14,6 +16,8 @@ pub struct MemoryServices {
     pub list: Arc<ListMemoriesUseCase>,
     pub delete: Arc<DeleteMemoryUseCase>,
     pub ingestion_health: Arc<GetIngestionHealthUseCase>,
+    pub idempotency: Option<Arc<dyn IdempotencyStore>>,
+    pub max_document_bytes: usize,
 }
 
 /// Shared immutable application state injected into Axum route handlers.
@@ -47,5 +51,12 @@ impl AppState {
             readiness_use_case,
             memory_services: Some(memory_services),
         }
+    }
+
+    /// Returns the configured maximum document/content byte limit.
+    pub fn max_document_bytes(&self) -> usize {
+        self.memory_services
+            .as_ref()
+            .map_or(DEFAULT_MAX_DOCUMENT_BYTES, |s| s.max_document_bytes)
     }
 }

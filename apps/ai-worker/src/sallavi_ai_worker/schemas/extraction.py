@@ -123,6 +123,7 @@ class ExtractionHealthResponse(BaseModel):
 
     configured: bool
     available: bool
+    status: str
     provider: str | None = None
     model: str | None = None
     prompt_version: str | None = None

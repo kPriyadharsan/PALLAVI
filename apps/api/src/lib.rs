@@ -7,7 +7,9 @@ pub mod routes;
 pub mod state;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
+use sallavi_domain::max_http_body_bytes_for_limit;
 use sallavi_infrastructure::CorsConfig;
 use std::time::Duration;
 use utoipa::OpenApi;
@@ -24,6 +26,8 @@ pub fn build_router(
     cors_config: &CorsConfig,
     request_timeout: Duration,
 ) -> Result<Router, sallavi_infrastructure::ConfigError> {
+    let max_body_bytes = max_http_body_bytes_for_limit(state.max_document_bytes());
+
     let api_v1 = Router::new()
         .route("/health/live", get(health::health_live))
         .route("/health/ready", get(health::health_ready))
@@ -36,7 +40,8 @@ pub fn build_router(
         .route(
             "/memories/{id}",
             get(memories::get_memory).delete(memories::delete_memory),
-        );
+        )
+        .layer(DefaultBodyLimit::max(max_body_bytes));
 
     let router = Router::new()
         .nest("/api/v1", api_v1)

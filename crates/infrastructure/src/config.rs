@@ -192,6 +192,12 @@ impl AppConfig {
         let ai_worker = parse_ai_worker_config(&lookup)?;
         let ingestion = parse_ingestion_config(&lookup)?;
 
+        if matches!(environment, Environment::Staging | Environment::Production)
+            && ai_worker.internal_token.is_none()
+        {
+            return Err(ConfigError::MissingEnv("AI_WORKER_INTERNAL_TOKEN"));
+        }
+
         Ok(Self {
             environment,
             log_format,
@@ -539,5 +545,31 @@ mod tests {
     fn requires_database_credentials_without_hardcoded_fallback() {
         let err = AppConfig::from_lookup(map_lookup(&[])).unwrap_err();
         assert!(matches!(err, ConfigError::MissingEnv("DATABASE_URL")));
+    }
+
+    #[test]
+    fn fails_closed_in_production_without_internal_token() {
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("SALLAVI_ENV", "production"),
+            (
+                "DATABASE_URL",
+                "postgres://sallavi:pw@127.0.0.1:5432/sallavi_memory",
+            ),
+        ]))
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::MissingEnv("AI_WORKER_INTERNAL_TOKEN")
+        ));
+
+        let ok = AppConfig::from_lookup(map_lookup(&[
+            ("SALLAVI_ENV", "production"),
+            (
+                "DATABASE_URL",
+                "postgres://sallavi:pw@127.0.0.1:5432/sallavi_memory",
+            ),
+            ("AI_WORKER_INTERNAL_TOKEN", "prod-shared-secret-token-value"),
+        ]));
+        assert!(ok.is_ok());
     }
 }

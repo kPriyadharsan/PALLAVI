@@ -2,12 +2,17 @@ use std::str::FromStr;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
-use sallavi_application::{CreateManualMemoryInput, IngestDocumentInput, IngestMemoryInput};
-use sallavi_domain::{MemoryId, MemoryRecord, MemoryType, SourceKind};
+use sallavi_application::{
+    CreateManualMemoryInput, IdempotencyBeginOutcome, IngestDocumentInput, IngestMemoryInput,
+};
+use sallavi_domain::{
+    MemoryId, MemoryRecord, MemoryType, SourceKind, max_base64_chars_for_bytes, sha256_hex,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::{IntoParams, ToSchema};
@@ -15,6 +20,8 @@ use uuid::Uuid;
 
 use crate::error::{ApiError, ErrorResponse};
 use crate::state::{AppState, MemoryServices};
+
+const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 
 /// Serialized authoritative memory record returned by SALLAVI HTTP endpoints.
 #[derive(Debug, Serialize, ToSchema)]
@@ -49,7 +56,7 @@ impl From<MemoryRecord> for MemoryDto {
 }
 
 /// Request payload for `POST /api/v1/memories` (manual creation without AI extraction).
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct CreateMemoryHttpRequest {
     #[schema(example = "preference")]
     pub memory_type: String,
@@ -76,7 +83,7 @@ pub struct CreateMemoryHttpResponse {
 }
 
 /// Optional document input payload for `POST /api/v1/memories/ingest`.
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct IngestDocumentHttpRequest {
     #[schema(example = "notes.md")]
     pub filename: String,
@@ -89,7 +96,7 @@ pub struct IngestDocumentHttpRequest {
 }
 
 /// Request payload for `POST /api/v1/memories/ingest` (intelligent AI extraction pipeline).
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct IngestMemoriesHttpRequest {
     #[schema(example = "I am learning Rust and want to use it as a major technology in SALLAVI.")]
     pub content: Option<String>,
@@ -146,6 +153,7 @@ pub struct DeleteMemoryHttpResponse {
 pub struct IngestionHealthHttpResponse {
     pub configured: bool,
     pub available: bool,
+    pub status: String,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub prompt_version: Option<String>,
@@ -169,56 +177,174 @@ fn parse_uuid_param(raw: &str) -> Result<Uuid, ApiError> {
     })
 }
 
+fn extract_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let Some(header_val) = headers.get(IDEMPOTENCY_KEY_HEADER) else {
+        return Ok(None);
+    };
+    let raw = header_val.to_str().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "Idempotency-Key header must be valid UTF-8",
+        )
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 || trimmed.chars().any(char::is_control) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "Idempotency-Key must be 1..=255 printable characters",
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn hash_request_payload<T: Serialize>(payload: &T) -> Result<String, ApiError> {
+    let serialized = serde_json::to_vec(payload).map_err(|_| ApiError::internal())?;
+    Ok(sha256_hex(&serialized))
+}
+
+fn decode_ingest_document(
+    doc: IngestDocumentHttpRequest,
+    max_document_bytes: usize,
+) -> Result<IngestDocumentInput, ApiError> {
+    let raw_bytes = match (doc.content_text, doc.content_base64) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                "document must specify either 'content_text' or 'content_base64', not both",
+            ));
+        }
+        (None, None) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "validation_error",
+                "document requires either 'content_text' or 'content_base64'",
+            ));
+        }
+        (Some(text), None) => text.into_bytes(),
+        (None, Some(b64)) => {
+            let trimmed_b64 = b64.trim();
+            let max_b64 = max_base64_chars_for_bytes(max_document_bytes);
+            if trimmed_b64.len() > max_b64 {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                    format!("document exceeds maximum size of {max_document_bytes} bytes"),
+                ));
+            }
+            BASE64_STANDARD.decode(trimmed_b64).map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "validation_error",
+                    "document content_base64 is not valid base64",
+                )
+            })?
+        }
+    };
+    Ok(IngestDocumentInput {
+        filename: doc.filename,
+        content_type: doc.content_type,
+        raw_bytes,
+    })
+}
+
 /// Creates a memory manually without requiring an AI extraction provider.
 #[utoipa::path(
     post,
     path = "/api/v1/memories",
     tag = "memories",
+    params(
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional request-level idempotency key")
+    ),
     request_body = CreateMemoryHttpRequest,
     responses(
         (status = 201, description = "Memory persisted with source and outbox event", body = CreateMemoryHttpResponse),
         (status = 400, description = "Invalid memory input", body = ErrorResponse),
+        (status = 409, description = "Idempotency-Key conflict", body = ErrorResponse),
         (status = 503, description = "Database unavailable", body = ErrorResponse)
     )
 )]
 pub async fn create_memory(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<CreateMemoryHttpRequest>,
-) -> Result<(StatusCode, Json<CreateMemoryHttpResponse>), ApiError> {
+) -> Result<Response, ApiError> {
     let services = require_memory_services(&state)?;
+    let idempotency_key = extract_idempotency_key(&headers)?;
+    let request_hash = hash_request_payload(&body)?;
 
-    let memory_type = MemoryType::from_str(&body.memory_type).map_err(|err| {
-        ApiError::new(StatusCode::BAD_REQUEST, "validation_error", err.to_string())
-    })?;
-    let source_type = match body.source_type {
-        Some(raw) => SourceKind::from_str(&raw).map_err(|err| {
+    if let (Some(key), Some(idem_store)) = (&idempotency_key, &services.idempotency)
+        && let IdempotencyBeginOutcome::Completed {
+            status_code,
+            response_body,
+        } = idem_store
+            .begin_request("POST /api/v1/memories", key, &request_hash)
+            .await?
+    {
+        let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::CREATED);
+        return Ok((status, Json(response_body)).into_response());
+    }
+
+    let execution = async {
+        let memory_type = MemoryType::from_str(&body.memory_type).map_err(|err| {
             ApiError::new(StatusCode::BAD_REQUEST, "validation_error", err.to_string())
-        })?,
-        None => SourceKind::Manual,
-    };
+        })?;
+        let source_type = match body.source_type {
+            Some(raw) => SourceKind::from_str(&raw).map_err(|err| {
+                ApiError::new(StatusCode::BAD_REQUEST, "validation_error", err.to_string())
+            })?,
+            None => SourceKind::Manual,
+        };
 
-    let result = services
-        .create_manual
-        .execute(CreateManualMemoryInput {
-            memory_type,
-            content: body.content,
-            source_type,
-            source_title: body.source_title,
-            external_ref: body.external_ref,
-            importance: body.importance,
-            confidence: body.confidence,
-            metadata: body.metadata.unwrap_or(Value::Null),
-        })
-        .await?;
+        let result = services
+            .create_manual
+            .execute(CreateManualMemoryInput {
+                memory_type,
+                content: body.content,
+                source_type,
+                source_title: body.source_title,
+                external_ref: body.external_ref,
+                importance: body.importance,
+                confidence: body.confidence,
+                metadata: body.metadata.unwrap_or(Value::Null),
+            })
+            .await?;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(CreateMemoryHttpResponse {
+        Ok::<CreateMemoryHttpResponse, ApiError>(CreateMemoryHttpResponse {
             memory: MemoryDto::from(result.memory),
             source_id: result.source.id.as_uuid(),
             outbox_event_id: result.outbox_event_id.as_uuid(),
-        }),
-    ))
+        })
+    }
+    .await;
+
+    match execution {
+        Ok(payload) => {
+            if let (Some(key), Some(idem_store)) = (&idempotency_key, &services.idempotency) {
+                let json_text =
+                    serde_json::to_string(&payload).map_err(|_| ApiError::internal())?;
+                let json_val: Value =
+                    serde_json::from_str(&json_text).map_err(|_| ApiError::internal())?;
+                idem_store
+                    .complete_request(
+                        "POST /api/v1/memories",
+                        key,
+                        StatusCode::CREATED.as_u16(),
+                        &json_val,
+                    )
+                    .await?;
+            }
+            Ok((StatusCode::CREATED, Json(payload)).into_response())
+        }
+        Err(err) => {
+            if let (Some(key), Some(idem_store)) = (&idempotency_key, &services.idempotency) {
+                let _ = idem_store.fail_request("POST /api/v1/memories", key).await;
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Runs the intelligent memory ingestion pipeline (extraction -> validation -> atomic save).
@@ -226,10 +352,15 @@ pub async fn create_memory(
     post,
     path = "/api/v1/memories/ingest",
     tag = "memories",
+    params(
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional request-level idempotency key")
+    ),
     request_body = IngestMemoriesHttpRequest,
     responses(
         (status = 201, description = "Extracted memories validated and persisted atomically", body = IngestMemoriesHttpResponse),
         (status = 400, description = "Invalid ingestion request or candidate", body = ErrorResponse),
+        (status = 409, description = "Idempotency-Key conflict", body = ErrorResponse),
+        (status = 413, description = "Payload exceeds configured size limit", body = ErrorResponse),
         (status = 415, description = "Unsupported document media type", body = ErrorResponse),
         (status = 502, description = "Extraction provider failure or invalid JSON", body = ErrorResponse),
         (status = 503, description = "Extraction unconfigured or database unavailable", body = ErrorResponse),
@@ -238,72 +369,56 @@ pub async fn create_memory(
 )]
 pub async fn ingest_memories(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<IngestMemoriesHttpRequest>,
-) -> Result<(StatusCode, Json<IngestMemoriesHttpResponse>), ApiError> {
+) -> Result<Response, ApiError> {
     let services = require_memory_services(&state)?;
+    let idempotency_key = extract_idempotency_key(&headers)?;
+    let request_hash = hash_request_payload(&body)?;
 
-    let default_source = if body.document.is_some() {
-        SourceKind::Document
-    } else {
-        SourceKind::Manual
-    };
-    let source_type = match body.source_type {
-        Some(raw) => SourceKind::from_str(&raw).map_err(|err| {
-            ApiError::new(StatusCode::BAD_REQUEST, "validation_error", err.to_string())
-        })?,
-        None => default_source,
-    };
+    if let (Some(key), Some(idem_store)) = (&idempotency_key, &services.idempotency)
+        && let IdempotencyBeginOutcome::Completed {
+            status_code,
+            response_body,
+        } = idem_store
+            .begin_request("POST /api/v1/memories/ingest", key, &request_hash)
+            .await?
+    {
+        let status = StatusCode::from_u16(status_code).unwrap_or(StatusCode::CREATED);
+        return Ok((status, Json(response_body)).into_response());
+    }
 
-    let document = match body.document {
-        None => None,
-        Some(doc) => {
-            let raw_bytes = match (doc.content_text, doc.content_base64) {
-                (Some(_), Some(_)) => {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        "validation_error",
-                        "document must specify either 'content_text' or 'content_base64', not both",
-                    ));
-                }
-                (None, None) => {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        "validation_error",
-                        "document requires either 'content_text' or 'content_base64'",
-                    ));
-                }
-                (Some(text), None) => text.into_bytes(),
-                (None, Some(b64)) => BASE64_STANDARD.decode(b64.trim()).map_err(|_| {
-                    ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        "validation_error",
-                        "document content_base64 is not valid base64",
-                    )
-                })?,
-            };
-            Some(IngestDocumentInput {
-                filename: doc.filename,
-                content_type: doc.content_type,
-                raw_bytes,
+    let execution = async {
+        let default_source = if body.document.is_some() {
+            SourceKind::Document
+        } else {
+            SourceKind::Manual
+        };
+        let source_type = match body.source_type {
+            Some(raw) => SourceKind::from_str(&raw).map_err(|err| {
+                ApiError::new(StatusCode::BAD_REQUEST, "validation_error", err.to_string())
+            })?,
+            None => default_source,
+        };
+
+        let document = body
+            .document
+            .map(|doc| decode_ingest_document(doc, services.max_document_bytes))
+            .transpose()?;
+
+        let result = services
+            .ingest
+            .execute(IngestMemoryInput {
+                content: body.content,
+                document,
+                source_type,
+                source_title: body.source_title,
+                external_ref: body.external_ref,
+                metadata: body.metadata.unwrap_or(Value::Null),
             })
-        }
-    };
+            .await?;
 
-    let result = services
-        .ingest
-        .execute(IngestMemoryInput {
-            content: body.content,
-            document,
-            source_type,
-            source_title: body.source_title,
-            external_ref: body.external_ref,
-            metadata: body.metadata.unwrap_or(Value::Null),
-        })
-        .await?;
-
-    Ok((
-        StatusCode::CREATED,
-        Json(IngestMemoriesHttpResponse {
+        Ok::<IngestMemoriesHttpResponse, ApiError>(IngestMemoriesHttpResponse {
             source_id: result.source.id.as_uuid(),
             source_type: result.source.kind.as_str().to_owned(),
             source_title: result.source.title,
@@ -317,8 +432,37 @@ pub async fn ingest_memories(
                 .into_iter()
                 .map(|id| id.as_uuid())
                 .collect(),
-        }),
-    ))
+        })
+    }
+    .await;
+
+    match execution {
+        Ok(payload) => {
+            if let (Some(key), Some(idem_store)) = (&idempotency_key, &services.idempotency) {
+                let json_text =
+                    serde_json::to_string(&payload).map_err(|_| ApiError::internal())?;
+                let json_val: Value =
+                    serde_json::from_str(&json_text).map_err(|_| ApiError::internal())?;
+                idem_store
+                    .complete_request(
+                        "POST /api/v1/memories/ingest",
+                        key,
+                        StatusCode::CREATED.as_u16(),
+                        &json_val,
+                    )
+                    .await?;
+            }
+            Ok((StatusCode::CREATED, Json(payload)).into_response())
+        }
+        Err(err) => {
+            if let (Some(key), Some(idem_store)) = (&idempotency_key, &services.idempotency) {
+                let _ = idem_store
+                    .fail_request("POST /api/v1/memories/ingest", key)
+                    .await;
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Retrieves a single authoritative memory record by UUID.
@@ -434,6 +578,7 @@ pub async fn ingestion_health(
         Json(IngestionHealthHttpResponse {
             configured: report.configured,
             available: report.available,
+            status: report.status,
             provider: report.provider,
             model: report.model,
             prompt_version: report.prompt_version,

@@ -12,10 +12,10 @@ pub use ports::{
     DenseSparseEmbedding, DependencyCheckResult, DependencyHealthState, DependencyProbe,
     EmbeddingBatchResult, EmbeddingInput, EmbeddingProvider, ExtractionCandidateDto,
     ExtractionDocumentPayload, ExtractionHealth, ExtractionProvider, ExtractionRequest,
-    ExtractionResponse, ListMemoriesQuery, MemoryPage, MemoryRepository, MemorySourceRepository,
-    OutboxRepository, RerankCandidate, RerankProvider, RerankResult, SparseVectorData,
-    TransactionalMemoryStore, VectorCollectionSpec, VectorDistanceMetric, VectorSearchHit,
-    VectorSearchQuery, VectorStore, VectorUpsertPoint,
+    ExtractionResponse, IdempotencyBeginOutcome, IdempotencyStore, ListMemoriesQuery, MemoryPage,
+    MemoryRepository, MemorySourceRepository, OutboxRepository, RerankCandidate, RerankProvider,
+    RerankResult, SparseVectorData, TransactionalMemoryStore, VectorCollectionSpec,
+    VectorDistanceMetric, VectorSearchHit, VectorSearchQuery, VectorStore, VectorUpsertPoint,
 };
 pub use use_cases::{
     CheckReadinessUseCase, CreateManualMemoryInput, CreateManualMemoryUseCase, CreatedMemoryResult,

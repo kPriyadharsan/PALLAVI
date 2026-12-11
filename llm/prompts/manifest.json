@@ -1,9 +1,14 @@
 {
-  "active_version": "v1",
+  "active_version": "v2",
   "prompts": {
     "v1": {
       "file": "memory_extraction_v1.txt",
       "description": "Milestone 02 structured JSON memory extraction prompt",
+      "schema_version": 1
+    },
+    "v2": {
+      "file": "memory_extraction_v2.txt",
+      "description": "Milestone 02.1 hardened prompt with untrusted-source boundary and injection resistance",
       "schema_version": 1
     }
   }

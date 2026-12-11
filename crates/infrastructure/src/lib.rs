@@ -15,8 +15,9 @@ pub use config::{
     IngestionConfig, LogFormat, QdrantConfig, RedactedString, ServerConfig,
 };
 pub use postgres::{
-    PgHealthProbe, PgMemoryRepository, PgMemorySourceRepository, PgOutboxRepository,
-    PgTransactionalMemoryStore, connect_pool, connect_pool_lazy, run_migrations,
+    PgHealthProbe, PgIdempotencyStore, PgMemoryRepository, PgMemorySourceRepository,
+    PgOutboxRepository, PgTransactionalMemoryStore, connect_pool, connect_pool_lazy,
+    run_migrations,
 };
 pub use qdrant::{QdrantHealthProbe, QdrantVectorStore};
 pub use telemetry::init_tracing;
