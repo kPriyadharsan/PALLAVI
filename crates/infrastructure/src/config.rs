@@ -1,0 +1,517 @@
+use std::env;
+use std::fmt;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use sallavi_application::{VectorCollectionSpec, VectorDistanceMetric};
+use sallavi_domain::validate_collection_name;
+use thiserror::Error;
+
+/// Secret wrapper that redacts sensitive credentials in logs and `Debug` output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedString(String);
+
+impl RedactedString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for RedactedString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Errors raised while parsing or validating runtime configuration.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("missing required environment variable: {0}")]
+    MissingEnv(&'static str),
+
+    #[error("invalid environment variable `{key}`: {reason}")]
+    InvalidValue { key: &'static str, reason: String },
+}
+
+/// Deployment environment mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Environment {
+    Development,
+    Staging,
+    Production,
+}
+
+impl Environment {
+    fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "development" | "dev" | "local" => Ok(Self::Development),
+            "staging" | "stage" => Ok(Self::Staging),
+            "production" | "prod" => Ok(Self::Production),
+            other => Err(ConfigError::InvalidValue {
+                key: "SALLAVI_ENV",
+                reason: format!("unsupported value '{other}'"),
+            }),
+        }
+    }
+}
+
+/// Structured log formatting option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    Pretty,
+    Json,
+}
+
+impl LogFormat {
+    fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pretty" => Ok(Self::Pretty),
+            "json" => Ok(Self::Json),
+            other => Err(ConfigError::InvalidValue {
+                key: "LOG_FORMAT",
+                reason: format!("expected 'pretty' or 'json', got '{other}'"),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub request_timeout: Duration,
+}
+
+impl ServerConfig {
+    pub fn socket_addr(&self) -> Result<SocketAddr, ConfigError> {
+        format!("{}:{}", self.host, self.port)
+            .parse::<SocketAddr>()
+            .map_err(|err| ConfigError::InvalidValue {
+                key: "API_HOST",
+                reason: format!("cannot parse bind address: {err}"),
+            })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CorsConfig {
+    pub allowed_origins: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DatabaseConfig {
+    pub url: RedactedString,
+    pub max_connections: u32,
+    pub min_connections: u32,
+    pub connect_timeout: Duration,
+    pub run_migrations_on_startup: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct QdrantConfig {
+    pub url: String,
+    pub api_key: Option<RedactedString>,
+    pub timeout: Duration,
+    pub init_collection_on_startup: bool,
+    pub collection_spec: VectorCollectionSpec,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiWorkerConfig {
+    pub url: String,
+    pub timeout: Duration,
+    pub internal_token: Option<RedactedString>,
+}
+
+/// Validated runtime configuration loaded from `.env` and process environment variables.
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    pub environment: Environment,
+    pub log_format: LogFormat,
+    pub server: ServerConfig,
+    pub cors: CorsConfig,
+    pub database: DatabaseConfig,
+    pub qdrant: QdrantConfig,
+    pub ai_worker: AiWorkerConfig,
+}
+
+impl AppConfig {
+    /// Loads configuration after optionally ingesting a local `.env` file.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        let _ = dotenvy::dotenv();
+        Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    /// Loads configuration from a custom lookup closure (useful for deterministic unit tests).
+    pub fn from_lookup<F>(lookup: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let environment = match lookup("SALLAVI_ENV") {
+            Some(v) if !v.trim().is_empty() => Environment::parse(&v)?,
+            _ => Environment::Development,
+        };
+
+        let log_format = match lookup("LOG_FORMAT") {
+            Some(v) if !v.trim().is_empty() => LogFormat::parse(&v)?,
+            _ => match environment {
+                Environment::Production => LogFormat::Json,
+                Environment::Development | Environment::Staging => LogFormat::Pretty,
+            },
+        };
+
+        let host = non_empty_or_default(&lookup, "API_HOST", "127.0.0.1");
+        let port = parse_u16_or_default(&lookup, "API_PORT", 8080)?;
+        let request_timeout_secs =
+            parse_positive_u64_or_default(&lookup, "API_REQUEST_TIMEOUT_SECS", 30)?;
+
+        let server = ServerConfig {
+            host,
+            port,
+            request_timeout: Duration::from_secs(request_timeout_secs),
+        };
+        let _ = server.socket_addr()?;
+
+        let cors = CorsConfig {
+            allowed_origins: parse_cors_origins(&lookup)?,
+        };
+
+        let database = parse_database_config(&lookup)?;
+        let qdrant = parse_qdrant_config(&lookup)?;
+        let ai_worker = parse_ai_worker_config(&lookup)?;
+
+        Ok(Self {
+            environment,
+            log_format,
+            server,
+            cors,
+            database,
+            qdrant,
+            ai_worker,
+        })
+    }
+}
+
+fn non_empty_or_default<F>(lookup: &F, key: &str, default: &str) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match lookup(key) {
+        Some(v) if !v.trim().is_empty() => v.trim().to_owned(),
+        _ => default.to_owned(),
+    }
+}
+
+fn optional_non_empty<F>(lookup: &F, key: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    lookup(key)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn parse_u16_or_default<F>(lookup: &F, key: &'static str, default: u16) -> Result<u16, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match optional_non_empty(lookup, key) {
+        None => Ok(default),
+        Some(raw) => raw.parse::<u16>().map_err(|err| ConfigError::InvalidValue {
+            key,
+            reason: format!("expected valid u16 port: {err}"),
+        }),
+    }
+}
+
+fn parse_positive_u64_or_default<F>(
+    lookup: &F,
+    key: &'static str,
+    default: u64,
+) -> Result<u64, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match optional_non_empty(lookup, key) {
+        None => Ok(default),
+        Some(raw) => {
+            let parsed = raw
+                .parse::<u64>()
+                .map_err(|err| ConfigError::InvalidValue {
+                    key,
+                    reason: format!("expected positive integer: {err}"),
+                })?;
+            if parsed == 0 {
+                return Err(ConfigError::InvalidValue {
+                    key,
+                    reason: "must be greater than 0".to_owned(),
+                });
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+fn parse_u32_or_default<F>(lookup: &F, key: &'static str, default: u32) -> Result<u32, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match optional_non_empty(lookup, key) {
+        None => Ok(default),
+        Some(raw) => raw.parse::<u32>().map_err(|err| ConfigError::InvalidValue {
+            key,
+            reason: format!("expected integer: {err}"),
+        }),
+    }
+}
+
+fn parse_bool_or_default<F>(
+    lookup: &F,
+    key: &'static str,
+    default: bool,
+) -> Result<bool, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match optional_non_empty(lookup, key) {
+        None => Ok(default),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            _ => Err(ConfigError::InvalidValue {
+                key,
+                reason: format!("expected boolean ('true' or 'false'), got '{raw}'"),
+            }),
+        },
+    }
+}
+
+fn parse_cors_origins<F>(lookup: &F) -> Result<Vec<String>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw = optional_non_empty(lookup, "CORS_ALLOWED_ORIGINS").unwrap_or_else(|| {
+        "http://localhost:3000,http://127.0.0.1:3000,http://localhost:8080,http://127.0.0.1:8080"
+            .to_owned()
+    });
+
+    let origins: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    if origins.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            key: "CORS_ALLOWED_ORIGINS",
+            reason: "at least one explicit allowed origin is required".to_owned(),
+        });
+    }
+
+    if origins.iter().any(|origin| origin == "*") {
+        return Err(ConfigError::InvalidValue {
+            key: "CORS_ALLOWED_ORIGINS",
+            reason: "wildcard '*' is disallowed; configure explicit origins".to_owned(),
+        });
+    }
+
+    Ok(origins)
+}
+
+fn parse_database_config<F>(lookup: &F) -> Result<DatabaseConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let url = if let Some(url) = optional_non_empty(lookup, "DATABASE_URL") {
+        url
+    } else {
+        let user = optional_non_empty(lookup, "POSTGRES_USER")
+            .ok_or(ConfigError::MissingEnv("DATABASE_URL"))?;
+        let password = optional_non_empty(lookup, "POSTGRES_PASSWORD")
+            .ok_or(ConfigError::MissingEnv("POSTGRES_PASSWORD"))?;
+        let host = non_empty_or_default(lookup, "POSTGRES_HOST", "127.0.0.1");
+        let port = parse_u16_or_default(lookup, "POSTGRES_PORT", 5432)?;
+        let db = non_empty_or_default(lookup, "POSTGRES_DB", "sallavi_memory");
+        format!("postgres://{user}:{password}@{host}:{port}/{db}")
+    };
+
+    if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
+        return Err(ConfigError::InvalidValue {
+            key: "DATABASE_URL",
+            reason: "must start with 'postgres://' or 'postgresql://'".to_owned(),
+        });
+    }
+
+    let max_connections = parse_u32_or_default(lookup, "DATABASE_MAX_CONNECTIONS", 10)?;
+    if max_connections == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "DATABASE_MAX_CONNECTIONS",
+            reason: "must be at least 1".to_owned(),
+        });
+    }
+
+    let min_connections = parse_u32_or_default(lookup, "DATABASE_MIN_CONNECTIONS", 1)?;
+    if min_connections > max_connections {
+        return Err(ConfigError::InvalidValue {
+            key: "DATABASE_MIN_CONNECTIONS",
+            reason: "cannot exceed DATABASE_MAX_CONNECTIONS".to_owned(),
+        });
+    }
+
+    let connect_timeout_secs =
+        parse_positive_u64_or_default(lookup, "DATABASE_CONNECT_TIMEOUT_SECS", 5)?;
+    let run_migrations_on_startup =
+        parse_bool_or_default(lookup, "RUN_MIGRATIONS_ON_STARTUP", true)?;
+
+    Ok(DatabaseConfig {
+        url: RedactedString::new(url),
+        max_connections,
+        min_connections,
+        connect_timeout: Duration::from_secs(connect_timeout_secs),
+        run_migrations_on_startup,
+    })
+}
+
+fn parse_qdrant_config<F>(lookup: &F) -> Result<QdrantConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let url = non_empty_or_default(lookup, "QDRANT_URL", "http://127.0.0.1:6334");
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(ConfigError::InvalidValue {
+            key: "QDRANT_URL",
+            reason: "must start with 'http://' or 'https://'".to_owned(),
+        });
+    }
+
+    let api_key = optional_non_empty(lookup, "QDRANT_API_KEY").map(RedactedString::new);
+    let timeout_secs = parse_positive_u64_or_default(lookup, "QDRANT_TIMEOUT_SECS", 5)?;
+    let init_collection_on_startup =
+        parse_bool_or_default(lookup, "INIT_QDRANT_COLLECTION_ON_STARTUP", false)?;
+
+    let collection_name =
+        non_empty_or_default(lookup, "QDRANT_COLLECTION_NAME", "sallavi_memories");
+    validate_collection_name(&collection_name).map_err(|err| ConfigError::InvalidValue {
+        key: "QDRANT_COLLECTION_NAME",
+        reason: err.to_string(),
+    })?;
+
+    let dense_vector_name = non_empty_or_default(lookup, "QDRANT_DENSE_VECTOR_NAME", "dense");
+    let dense_dimension = parse_positive_u64_or_default(lookup, "QDRANT_DENSE_VECTOR_SIZE", 1024)?;
+    let sparse_vector_name = non_empty_or_default(lookup, "QDRANT_SPARSE_VECTOR_NAME", "sparse");
+    let on_disk_payload = parse_bool_or_default(lookup, "QDRANT_ON_DISK_PAYLOAD", true)?;
+    let sparse_use_idf = parse_bool_or_default(lookup, "QDRANT_SPARSE_USE_IDF", false)?;
+
+    let collection_spec = VectorCollectionSpec {
+        collection_name,
+        dense_vector_name,
+        dense_dimension,
+        distance: VectorDistanceMetric::Cosine,
+        sparse_vector_name,
+        on_disk_payload,
+        sparse_use_idf,
+    };
+    collection_spec
+        .validate()
+        .map_err(|err| ConfigError::InvalidValue {
+            key: "QDRANT_COLLECTION_NAME",
+            reason: err.to_string(),
+        })?;
+
+    Ok(QdrantConfig {
+        url,
+        api_key,
+        timeout: Duration::from_secs(timeout_secs),
+        init_collection_on_startup,
+        collection_spec,
+    })
+}
+
+fn parse_ai_worker_config<F>(lookup: &F) -> Result<AiWorkerConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let url = non_empty_or_default(lookup, "AI_WORKER_URL", "http://127.0.0.1:8090");
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(ConfigError::InvalidValue {
+            key: "AI_WORKER_URL",
+            reason: "must start with 'http://' or 'https://'".to_owned(),
+        });
+    }
+
+    let timeout_secs = parse_positive_u64_or_default(lookup, "AI_WORKER_TIMEOUT_SECS", 15)?;
+    let internal_token =
+        optional_non_empty(lookup, "AI_WORKER_INTERNAL_TOKEN").map(RedactedString::new);
+
+    Ok(AiWorkerConfig {
+        url,
+        timeout: Duration::from_secs(timeout_secs),
+        internal_token,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn map_lookup(entries: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn loads_valid_config_and_redacts_secrets() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            (
+                "DATABASE_URL",
+                "postgres://sallavi:super_secret_pw@127.0.0.1:5432/sallavi_memory",
+            ),
+            ("QDRANT_API_KEY", "qdrant-secret-token"),
+        ]))
+        .unwrap();
+
+        assert_eq!(cfg.qdrant.collection_spec.dense_dimension, 1024);
+        assert_eq!(cfg.server.port, 8080);
+
+        let debug_repr = format!("{cfg:?}");
+        assert!(!debug_repr.contains("super_secret_pw"));
+        assert!(!debug_repr.contains("qdrant-secret-token"));
+        assert!(debug_repr.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn rejects_wildcard_cors() {
+        let err = AppConfig::from_lookup(map_lookup(&[
+            (
+                "DATABASE_URL",
+                "postgres://sallavi:pw@127.0.0.1:5432/sallavi_memory",
+            ),
+            ("CORS_ALLOWED_ORIGINS", "*"),
+        ]))
+        .unwrap_err();
+
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue {
+                key: "CORS_ALLOWED_ORIGINS",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn requires_database_credentials_without_hardcoded_fallback() {
+        let err = AppConfig::from_lookup(map_lookup(&[])).unwrap_err();
+        assert!(matches!(err, ConfigError::MissingEnv("DATABASE_URL")));
+    }
+}

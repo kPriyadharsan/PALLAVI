@@ -1,0 +1,9 @@
+{
+  "collection_name": "sallavi_memories",
+  "dense_vector_name": "dense",
+  "dense_dimension": 1024,
+  "distance": "cosine",
+  "sparse_vector_name": "sparse",
+  "on_disk_payload": true,
+  "sparse_use_idf": false
+}
