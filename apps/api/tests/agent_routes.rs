@@ -1339,3 +1339,57 @@ async fn sse_tcp_disconnect_preserves_run_and_explicit_cancel_stops_stream() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cancel_val["run"]["status"], json!("cancelled"));
 }
+
+#[tokio::test]
+async fn startup_personality_profile_flag_and_fail_fast_preserve_m07_1_compatibility() {
+    let disabled_cfg = pallavi_infrastructure::PersonalityConfig {
+        enabled: false,
+        manifest_path: std::path::PathBuf::from("missing/manifest.json"),
+        profile_version: "1.0.0".to_owned(),
+    };
+    let disabled_loaded = AppState::load_startup_personality(&disabled_cfg)
+        .expect("disabled feature flag must not load or fail");
+    assert!(disabled_loaded.is_none());
+
+    let enabled_cfg = pallavi_infrastructure::PersonalityConfig {
+        enabled: true,
+        manifest_path: std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../llm/personalities/manifest.json"),
+        profile_version: "1.0.0".to_owned(),
+    };
+    let enabled_loaded = AppState::load_startup_personality(&enabled_cfg)
+        .expect("enabled startup loading of repository profile must succeed")
+        .expect("profile must be present when enabled");
+    assert_eq!(enabled_loaded.profile.profile_id, "pallavi");
+    assert_eq!(enabled_loaded.profile.profile_version, "1.0.0");
+    assert!(!enabled_loaded.profile.identity.is_real_sai_pallavi);
+
+    let state = AppState::new(Arc::new(CheckReadinessUseCase::new(vec![Arc::new(
+        UpProbe,
+    )])))
+    .with_personality_profile(Some(enabled_loaded));
+    let app = build_router(
+        state,
+        &CorsConfig {
+            allowed_origins: Vec::new(),
+        },
+        Duration::from_secs(5),
+    )
+    .expect("build router");
+    let (status, health) =
+        json_request(&app, Method::GET, "/api/v1/health/live", None, &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["status"], json!("ok"));
+
+    let invalid_enabled = pallavi_infrastructure::PersonalityConfig {
+        enabled: true,
+        manifest_path: std::path::PathBuf::from("nonexistent/manifest.json"),
+        profile_version: "1.0.0".to_owned(),
+    };
+    let startup_err = AppState::load_startup_personality(&invalid_enabled)
+        .expect_err("enabled startup must fail fast on missing manifest");
+    assert!(matches!(
+        startup_err,
+        pallavi_infrastructure::PersonalityLoadError::ManifestRead { .. }
+    ));
+}

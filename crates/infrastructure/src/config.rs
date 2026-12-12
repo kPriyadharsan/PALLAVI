@@ -1,6 +1,7 @@
 use std::env;
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use pallavi_application::{AgentRuntimeSettings, VectorCollectionSpec, VectorDistanceMetric};
@@ -300,6 +301,14 @@ impl AgentRuntimeConfig {
     }
 }
 
+/// Character personality profile loading configuration (M07.2.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalityConfig {
+    pub enabled: bool,
+    pub manifest_path: PathBuf,
+    pub profile_version: String,
+}
+
 /// Validated runtime configuration loaded from `.env` and process environment variables.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -317,6 +326,7 @@ pub struct AppConfig {
     pub auth: AuthConfig,
     pub llm: LlmConfig,
     pub agent_runtime: AgentRuntimeConfig,
+    pub personality: PersonalityConfig,
 }
 
 impl AppConfig {
@@ -437,6 +447,7 @@ impl AppConfig {
         let auth = parse_auth_config(&lookup, environment, &server.host)?;
         let llm = parse_llm_config(&lookup)?;
         let agent_runtime = parse_agent_runtime_config(&lookup)?;
+        let personality = parse_personality_config(&lookup)?;
 
         if matches!(environment, Environment::Staging | Environment::Production)
             && ai_worker.internal_token.is_none()
@@ -459,6 +470,7 @@ impl AppConfig {
             auth,
             llm,
             agent_runtime,
+            personality,
         })
     }
 }
@@ -1297,6 +1309,41 @@ where
     })
 }
 
+fn parse_personality_config<F>(lookup: &F) -> Result<PersonalityConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let enabled = parse_bool_or_default(lookup, "PALLAVI_PERSONALITY_ENABLED", false)?;
+    let raw_manifest = non_empty_or_default(
+        lookup,
+        "PALLAVI_PERSONALITY_MANIFEST_PATH",
+        "llm/personalities/manifest.json",
+    );
+    let profile_version =
+        non_empty_or_default(lookup, "PALLAVI_PERSONALITY_PROFILE_VERSION", "1.0.0");
+    let mut parts = profile_version.split('.');
+    let valid_semver = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(major), Some(minor), Some(patch), None) => [major, minor, patch]
+            .into_iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())),
+        _ => false,
+    };
+    if !valid_semver {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_PERSONALITY_PROFILE_VERSION",
+            reason: format!(
+                "must follow major.minor.patch numeric format, got '{profile_version}'"
+            ),
+        });
+    }
+
+    Ok(PersonalityConfig {
+        enabled,
+        manifest_path: PathBuf::from(raw_manifest),
+        profile_version,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1533,6 +1580,38 @@ mod tests {
             bad_active,
             ConfigError::InvalidValue {
                 key: "PALLAVI_AGENT_MAX_ACTIVE_RUNS_PER_SESSION",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn loads_personality_defaults_and_rejects_invalid_version() {
+        let defaults = AppConfig::from_lookup(map_lookup(&[(
+            "DATABASE_URL",
+            "postgres://pallavi:pw@127.0.0.1:5432/pallavi_memory",
+        )]))
+        .unwrap();
+        assert!(!defaults.personality.enabled);
+        assert_eq!(
+            defaults.personality.manifest_path,
+            PathBuf::from("llm/personalities/manifest.json")
+        );
+        assert_eq!(defaults.personality.profile_version, "1.0.0");
+
+        let bad_version = AppConfig::from_lookup(map_lookup(&[
+            (
+                "DATABASE_URL",
+                "postgres://pallavi:pw@127.0.0.1:5432/pallavi_memory",
+            ),
+            ("PALLAVI_PERSONALITY_ENABLED", "true"),
+            ("PALLAVI_PERSONALITY_PROFILE_VERSION", "v1"),
+        ]))
+        .unwrap_err();
+        assert!(matches!(
+            bad_version,
+            ConfigError::InvalidValue {
+                key: "PALLAVI_PERSONALITY_PROFILE_VERSION",
                 ..
             }
         ));

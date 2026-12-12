@@ -10,6 +10,7 @@ pub mod document;
 pub mod error;
 pub mod memory;
 pub mod outbox;
+pub mod personality;
 pub mod review;
 pub mod security;
 pub mod source;
@@ -43,6 +44,21 @@ pub use memory::{
     MemoryType, NewMemoryRecord, NewVersionInput,
 };
 pub use outbox::{OutboxAggregateType, OutboxEvent, OutboxEventId, OutboxEventType, OutboxStatus};
+pub use personality::{
+    AffectionPolicy, AffectionTone, AppearancePreferences, AutonomyPreference,
+    CANONICAL_CHARACTER_NAME, CANONICAL_PROFILE_ID, CharacterBoundaries, CharacterIdentity,
+    CharacterInterests, CharacterKind, CharacterProfile, CharacterProfileMetadata,
+    CharacterValueTag, CharacterValues, CommunicationLanguage, CommunicationPreferences,
+    ConversationIntent, CoreTrait, CoreTraits, EmotionalCharacterConfig, EmotionalMode,
+    ExplicitPersonalityOverride, ExpressivenessLevel, FictionalWorldProfile, HumourLevel,
+    HumourPolicy, HumourSuitability, IdentityTransparencyRule, InteractionStyle, InterestTopic,
+    LanguageResolutionSource, MemoryHandlingPreference, PersonalityPolicyResolver,
+    PersonalityResolutionInput, PersonalityResolutionMetadata, ProfileStatus,
+    RelationshipPreferences, RelationshipToneTag, ResolutionPriorityTier, ResolvedPersonalityState,
+    SUPPORTED_PERSONALITY_SCHEMA_VERSION, SareeFabric, SeriousnessLevel, SignatureQuirk,
+    TaskContext, TeasingPolicy, ThinkingPreferences, ThinkingStyle, TraitBalancePair,
+    UserInteractionSignal, ValidatedCharacterProfile,
+};
 pub use review::{
     MemoryRelationship, MemoryRelationshipId, MemoryRelationshipType, MemoryReview,
     MemoryReviewDecision, MemoryReviewId, MemoryReviewStatus, OrderedMemoryPair, ReviewActor,

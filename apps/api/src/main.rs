@@ -146,6 +146,8 @@ fn build_app_state(
     memory_repo: Arc<PgMemoryRepository>,
     outbox_repo: Arc<PgOutboxRepository>,
 ) -> anyhow::Result<(AppState, Arc<AgentRuntimeSupervisor>)> {
+    let personality_profile = AppState::load_startup_personality(&config.personality)
+        .context("failed loading PALLAVI character profile on startup")?;
     let transactional_store = Arc::new(PgTransactionalMemoryStore::new(pg_pool.clone()));
     let idempotency_store = Arc::new(PgIdempotencyStore::new(pg_pool.clone()));
     let review_store = Arc::new(PgMemoryReviewStore::new(pg_pool.clone()));
@@ -210,7 +212,8 @@ fn build_app_state(
         .with_semantic_services(semantic_services)
         .with_review_services(review_services)
         .with_security_services(security_services)
-        .with_agent_services(agent_services);
+        .with_agent_services(agent_services)
+        .with_personality_profile(personality_profile);
     Ok((state, agent_supervisor))
 }
 

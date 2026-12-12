@@ -75,6 +75,7 @@ pub struct AppState {
     pub review_services: Option<ReviewServices>,
     pub security_services: Option<SecurityServices>,
     pub agent_services: Option<AgentServices>,
+    pub personality_profile: Option<Arc<pallavi_domain::ValidatedCharacterProfile>>,
 }
 
 impl AppState {
@@ -89,6 +90,7 @@ impl AppState {
             review_services: None,
             security_services: None,
             agent_services: None,
+            personality_profile: None,
         }
     }
 
@@ -106,6 +108,7 @@ impl AppState {
             review_services: None,
             security_services: None,
             agent_services: None,
+            personality_profile: None,
         }
     }
 
@@ -135,6 +138,42 @@ impl AppState {
     pub fn with_agent_services(mut self, agent_services: AgentServices) -> Self {
         self.agent_services = Some(agent_services);
         self
+    }
+
+    /// Attaches an optional M07.2.1 validated character profile loaded at startup.
+    #[must_use]
+    pub fn with_personality_profile(
+        mut self,
+        personality_profile: Option<Arc<pallavi_domain::ValidatedCharacterProfile>>,
+    ) -> Self {
+        self.personality_profile = personality_profile;
+        self
+    }
+
+    /// Loads and logs the startup character profile according to `PALLAVI_PERSONALITY_*` config.
+    pub fn load_startup_personality(
+        config: &pallavi_infrastructure::PersonalityConfig,
+    ) -> Result<
+        Option<Arc<pallavi_domain::ValidatedCharacterProfile>>,
+        pallavi_infrastructure::PersonalityLoadError,
+    > {
+        let loaded =
+            pallavi_infrastructure::load_startup_personality_profile(config)?.map(Arc::new);
+        if let Some(ref validated) = loaded {
+            tracing::info!(
+                profile_id = %validated.profile.profile_id,
+                profile_version = %validated.profile.profile_version,
+                schema_version = validated.profile.schema_version,
+                sha256_prefix = %validated.sha256_prefix(),
+                "PALLAVI character profile loaded and verified"
+            );
+        } else {
+            tracing::info!(
+                personality_enabled = config.enabled,
+                "PALLAVI character profile disabled; keeping M07.1 runtime behavior"
+            );
+        }
+        Ok(loaded)
     }
 
     /// Returns the configured maximum document/content byte limit.

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "active_profile_id": "pallavi",
+  "active_version": "1.0.0",
+  "profiles": {
+    "1.0.0": {
+      "profile_id": "pallavi",
+      "profile_version": "1.0.0",
+      "schema_version": 1,
+      "file": "pallavi_profile_v1.json",
+      "sha256": "a91078d7f53915fe75033455ac9fc0ae18ebe5c50e6def3915ee216e8a4927c1",
+      "description": "Canonical reconciled PALLAVI M07.2.1 character profile derived from PALLAVI_Complete_Personality_Specification_v1.0.md"
+    }
+  }
+}
