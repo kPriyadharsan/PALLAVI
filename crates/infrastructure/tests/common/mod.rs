@@ -32,6 +32,8 @@ pub struct TestFixtureTracker {
     outbox_event_ids: Vec<Uuid>,
     review_ids: Vec<Uuid>,
     relationship_ids: Vec<Uuid>,
+    approval_ids: Vec<Uuid>,
+    principal_ids: Vec<Uuid>,
     idempotency_keys: Vec<(String, String)>,
     qdrant_collections: Vec<(QdrantConfig, String)>,
 }
@@ -55,6 +57,14 @@ impl TestFixtureTracker {
 
     pub fn track_relationship(&mut self, id: Uuid) {
         self.relationship_ids.push(id);
+    }
+
+    pub fn track_approval(&mut self, id: Uuid) {
+        self.approval_ids.push(id);
+    }
+
+    pub fn track_principal(&mut self, id: Uuid) {
+        self.principal_ids.push(id);
     }
 
     pub fn track_idempotency(&mut self, endpoint: impl Into<String>, key: impl Into<String>) {
@@ -154,6 +164,34 @@ async fn cleanup_tracked_fixtures(pool: &PgPool, tracker: &Arc<Mutex<TestFixture
     if !snapshot.source_ids.is_empty() {
         let _ = sqlx::query("DELETE FROM memory_sources WHERE id = ANY($1)")
             .bind(&snapshot.source_ids)
+            .execute(pool)
+            .await;
+    }
+
+    if !snapshot.approval_ids.is_empty() || !snapshot.principal_ids.is_empty() {
+        let _ = sqlx::query(
+            "DELETE FROM approval_requests \
+             WHERE id = ANY($1) OR requesting_principal_id = ANY($2) OR decided_by_principal_id = ANY($2)",
+        )
+        .bind(&snapshot.approval_ids)
+        .bind(&snapshot.principal_ids)
+        .execute(pool)
+        .await;
+    }
+
+    if !snapshot.principal_ids.is_empty() {
+        let _ = sqlx::query("DELETE FROM api_credentials WHERE principal_id = ANY($1)")
+            .bind(&snapshot.principal_ids)
+            .execute(pool)
+            .await;
+        let _ = sqlx::query(
+            "DELETE FROM principals WHERE id = ANY($1) AND owner_principal_id IS NOT NULL",
+        )
+        .bind(&snapshot.principal_ids)
+        .execute(pool)
+        .await;
+        let _ = sqlx::query("DELETE FROM principals WHERE id = ANY($1)")
+            .bind(&snapshot.principal_ids)
             .execute(pool)
             .await;
     }

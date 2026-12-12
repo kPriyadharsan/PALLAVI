@@ -6,6 +6,7 @@ use pallavi_application::{
     GetIndexingHealthUseCase, GetIngestionHealthUseCase, GetMemoryHistoryUseCase, GetMemoryUseCase,
     IdempotencyStore, IngestMemoryUseCase, ListMemoriesUseCase, ReindexMemoriesUseCase,
     RescanReviewsUseCase, ReviewManagementUseCase, SearchMemoriesUseCase,
+    SecurityGovernanceUseCase, SecurityRepository,
 };
 use pallavi_domain::DEFAULT_MAX_DOCUMENT_BYTES;
 
@@ -43,6 +44,14 @@ pub struct ReviewServices {
     pub idempotency: Option<Arc<dyn IdempotencyStore>>,
 }
 
+/// Container for M06 identity authentication, policy enforcement, human approvals, and audit logging.
+#[derive(Clone)]
+pub struct SecurityServices {
+    pub use_case: Arc<SecurityGovernanceUseCase>,
+    pub repo: Arc<dyn SecurityRepository>,
+    pub auth_enabled: bool,
+}
+
 /// Shared immutable application state injected into Axum route handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -52,6 +61,7 @@ pub struct AppState {
     pub memory_services: Option<MemoryServices>,
     pub semantic_services: Option<SemanticServices>,
     pub review_services: Option<ReviewServices>,
+    pub security_services: Option<SecurityServices>,
 }
 
 impl AppState {
@@ -64,6 +74,7 @@ impl AppState {
             memory_services: None,
             semantic_services: None,
             review_services: None,
+            security_services: None,
         }
     }
 
@@ -79,6 +90,7 @@ impl AppState {
             memory_services: Some(memory_services),
             semantic_services: None,
             review_services: None,
+            security_services: None,
         }
     }
 
@@ -93,6 +105,13 @@ impl AppState {
     #[must_use]
     pub fn with_review_services(mut self, review_services: ReviewServices) -> Self {
         self.review_services = Some(review_services);
+        self
+    }
+
+    /// Attaches Milestone 06 authentication, policy engine, approval, and audit services.
+    #[must_use]
+    pub fn with_security_services(mut self, security_services: SecurityServices) -> Self {
+        self.security_services = Some(security_services);
         self
     }
 

@@ -27,6 +27,7 @@ if ($IncludeIntegrationTests) {
     Write-Host "[6/6] Running isolated PostgreSQL & Qdrant integration tests (requires PALLAVI_TEST_DATABASE_URL)..."
     cargo test -p pallavi-infrastructure --test postgres_ingestion -- --ignored
     cargo test -p pallavi-infrastructure --test qdrant_semantic -- --ignored
+    cargo test -p pallavi-infrastructure --test security_harness -- --ignored
     if ($IncludeRealModelTest) {
         cargo test -p pallavi-infrastructure --test real_bge_m3 -- --ignored
     }

@@ -10,6 +10,7 @@ pub mod indexing;
 pub mod ports;
 pub mod retrieval;
 pub mod reviews;
+pub mod security;
 pub mod use_cases;
 
 pub use analysis::{
@@ -56,6 +57,13 @@ pub use reviews::{
     RescanReviewsUseCase, ResolveMemoryReviewCommand, ResolveMemoryReviewOutcome,
     ReviewIdempotencyFormatter, ReviewManagementUseCase, ReviewVersionResolutionSpec,
 };
+pub use security::{
+    ApprovalConsumptionSpec, BootstrapOwnerCommand, BootstrapOwnerOutcome,
+    CreateApprovalRequestCommand, CreateCredentialCommand, CreatePrincipalCommand,
+    NewSecurityAuditEvent, ProtectedMemoryExecutor, ProtectedVersionCommand,
+    RevokeCredentialCommand, RotateCredentialCommand, SecurityGovernanceUseCase,
+    SecurityRepository, TokenLookupResult, UpdatePrincipalCapabilitiesCommand,
+};
 pub use use_cases::{
     ArchiveMemoryResult, ArchiveMemoryUseCase, CheckReadinessUseCase, CreateManualMemoryInput,
     CreateManualMemoryUseCase, CreateMemoryVersionInput, CreateMemoryVersionResult,
@@ -63,5 +71,5 @@ pub use use_cases::{
     EnsureVectorCollectionUseCase, GetIngestionHealthUseCase, GetMemoryHistoryUseCase,
     GetMemoryUseCase, IngestDocumentInput, IngestMemoryInput, IngestMemoryUseCase, IngestionResult,
     ListMemoriesUseCase, MemoryHistoryResult, ReadinessReport, RegisterMemoryInput,
-    RegisterMemoryUseCase,
+    RegisterMemoryUseCase, prepare_memory_version_inputs,
 };

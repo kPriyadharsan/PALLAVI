@@ -31,6 +31,15 @@ pub enum ApplicationError {
     #[error("idempotency conflict: {0}")]
     IdempotencyConflict(String),
 
+    #[error("authentication required or invalid credentials: {0}")]
+    Unauthorized(String),
+
+    #[error("authorization denied: {0}")]
+    Forbidden(String),
+
+    #[error("explicit human approval required for '{action}': {reason}")]
+    ApprovalRequired { action: String, reason: String },
+
     #[error("configuration error: {0}")]
     Configuration(String),
 }

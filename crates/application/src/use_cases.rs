@@ -703,72 +703,8 @@ impl CreateMemoryVersionUseCase {
     where
         F: FnOnce(&CreateMemoryVersionResult) -> Result<Value, ApplicationError> + Send + 'static,
     {
-        let recorded_at = Utc::now();
-        let trimmed = input.content.trim();
-        let content_hash = sha256_hex(trimmed.as_bytes());
-
-        let mut source_meta = Map::new();
-        source_meta.insert(
-            "source_type".to_owned(),
-            Value::String(input.source_type.as_str().to_owned()),
-        );
-        source_meta.insert(
-            "content_hash_sha256".to_owned(),
-            Value::String(content_hash.clone()),
-        );
-        source_meta.insert("ingested_at".to_owned(), json!(recorded_at));
-        source_meta.insert(
-            "ingestion_mode".to_owned(),
-            Value::String("version_update".to_owned()),
-        );
-        source_meta.insert(
-            "supersedes_memory_id".to_owned(),
-            Value::String(input.target_memory_id.as_uuid().to_string()),
-        );
-
-        let source = MemorySource::new(NewMemorySource {
-            kind: input.source_type,
-            uri: None,
-            title: input.source_title,
-            external_ref: input.external_ref,
-            metadata: Value::Object(source_meta),
-        })?;
-
-        let mut memory_meta = match input.metadata {
-            Value::Null => Map::new(),
-            Value::Object(map) => map,
-            _ => {
-                return Err(ApplicationError::from(DomainError::Validation(
-                    "metadata must be a JSON object".to_owned(),
-                )));
-            }
-        };
-        memory_meta.insert(
-            "provenance".to_owned(),
-            json!({
-                "source_type": source.kind.as_str(),
-                "source_title": source.title,
-                "external_ref": source.external_ref,
-                "content_hash_sha256": content_hash,
-                "ingestion_mode": "version_update",
-                "supersedes_memory_id": input.target_memory_id.as_uuid(),
-                "recorded_at": recorded_at,
-            }),
-        );
-
-        let version_input = NewVersionInput {
-            memory_type: input.memory_type,
-            content: input.content,
-            source: source.kind.as_str().to_owned(),
-            source_id: Some(source.id),
-            importance: input.importance,
-            confidence: input.confidence,
-            metadata: Value::Object(memory_meta),
-            valid_from: input.valid_from,
-            valid_until: input.valid_until,
-            old_valid_until: input.old_valid_until,
-            supersession_reason: input.supersession_reason,
-        };
+        let target_memory_id = input.target_memory_id;
+        let (source, version_input) = prepare_memory_version_inputs(input)?;
 
         let source_for_idempotency = source.clone();
         let idempotency = lease.map(|lease| DeferredVersionIdempotency {
@@ -787,12 +723,7 @@ impl CreateMemoryVersionUseCase {
 
         let transition = self
             .store
-            .create_memory_version(
-                input.target_memory_id,
-                Some(&source),
-                &version_input,
-                idempotency,
-            )
+            .create_memory_version(target_memory_id, Some(&source), &version_input, idempotency)
             .await?;
 
         Ok(CreateMemoryVersionResult {
@@ -802,6 +733,79 @@ impl CreateMemoryVersionUseCase {
             outbox_event_ids: transition.outbox_event_ids,
         })
     }
+}
+
+/// Validates and builds the provenance `MemorySource` and `NewVersionInput` for version creation.
+pub fn prepare_memory_version_inputs(
+    input: CreateMemoryVersionInput,
+) -> Result<(MemorySource, NewVersionInput), ApplicationError> {
+    let recorded_at = Utc::now();
+    let trimmed = input.content.trim();
+    let content_hash = sha256_hex(trimmed.as_bytes());
+
+    let mut source_meta = Map::new();
+    source_meta.insert(
+        "source_type".to_owned(),
+        Value::String(input.source_type.as_str().to_owned()),
+    );
+    source_meta.insert(
+        "content_hash_sha256".to_owned(),
+        Value::String(content_hash.clone()),
+    );
+    source_meta.insert("ingested_at".to_owned(), json!(recorded_at));
+    source_meta.insert(
+        "ingestion_mode".to_owned(),
+        Value::String("version_update".to_owned()),
+    );
+    source_meta.insert(
+        "supersedes_memory_id".to_owned(),
+        Value::String(input.target_memory_id.as_uuid().to_string()),
+    );
+
+    let source = MemorySource::new(NewMemorySource {
+        kind: input.source_type,
+        uri: None,
+        title: input.source_title,
+        external_ref: input.external_ref,
+        metadata: Value::Object(source_meta),
+    })?;
+
+    let mut memory_meta = match input.metadata {
+        Value::Null => Map::new(),
+        Value::Object(map) => map,
+        _ => {
+            return Err(ApplicationError::from(DomainError::Validation(
+                "metadata must be a JSON object".to_owned(),
+            )));
+        }
+    };
+    memory_meta.insert(
+        "provenance".to_owned(),
+        json!({
+            "source_type": source.kind.as_str(),
+            "source_title": source.title,
+            "external_ref": source.external_ref,
+            "content_hash_sha256": content_hash,
+            "ingestion_mode": "version_update",
+            "supersedes_memory_id": input.target_memory_id.as_uuid(),
+            "recorded_at": recorded_at,
+        }),
+    );
+
+    let version_input = NewVersionInput {
+        memory_type: input.memory_type,
+        content: input.content,
+        source: source.kind.as_str().to_owned(),
+        source_id: Some(source.id),
+        importance: input.importance,
+        confidence: input.confidence,
+        metadata: Value::Object(memory_meta),
+        valid_from: input.valid_from,
+        valid_until: input.valid_until,
+        old_valid_until: input.old_valid_until,
+        supersession_reason: input.supersession_reason,
+    };
+    Ok((source, version_input))
 }
 
 /// Complete ordered version lineage for any memory ID in PostgreSQL.

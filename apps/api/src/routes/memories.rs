@@ -9,19 +9,24 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use chrono::{DateTime, Utc};
 use pallavi_application::{
-    ApplicationError, CreateManualMemoryInput, CreateMemoryVersionInput, CreateMemoryVersionResult,
-    CreatedMemoryResult, IdempotencyBeginOutcome, IdempotencyLease, IngestDocumentInput,
-    IngestMemoryInput, IngestionResult,
+    ApplicationError, ArchiveMemoryResult, CreateManualMemoryInput, CreateMemoryVersionInput,
+    CreateMemoryVersionResult, CreatedMemoryResult, IdempotencyBeginOutcome, IdempotencyLease,
+    IngestDocumentInput, IngestMemoryInput, IngestionResult, prepare_memory_version_inputs,
 };
 use pallavi_domain::{
-    MemoryId, MemoryLifecycleStatus, MemoryRecord, MemoryType, SourceKind,
-    max_base64_chars_for_bytes, sha256_hex,
+    ApprovalRequestId, AuthenticatedPrincipal, DomainError, MemoryId, MemoryLifecycleStatus,
+    MemoryRecord, MemoryType, OutboxEvent, PolicyAction, SourceKind, max_base64_chars_for_bytes,
+    sha256_hex,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use crate::auth::{
+    approval_payload_for_id, approval_payload_for_version, enforce_policy, extract_approval_id,
+    resolve_caller_if_enabled,
+};
 use crate::error::{ApiError, ErrorResponse};
 use crate::state::{AppState, MemoryServices};
 
@@ -459,6 +464,16 @@ pub async fn create_memory(
     Json(body): Json<CreateMemoryHttpRequest>,
 ) -> Result<Response, ApiError> {
     let services = require_memory_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::MemoryCreate,
+        None,
+        "memory",
+        None,
+    )
+    .await?;
     let request_hash = hash_request_payload(&body)?;
     let lease = match acquire_idempotency_or_replay(
         services,
@@ -545,6 +560,16 @@ pub async fn ingest_memories(
     Json(body): Json<IngestMemoriesHttpRequest>,
 ) -> Result<Response, ApiError> {
     let services = require_memory_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::MemoryIngest,
+        None,
+        "memory",
+        None,
+    )
+    .await?;
     let request_hash = hash_request_payload(&body)?;
     let lease = match acquire_idempotency_or_replay(
         services,
@@ -625,9 +650,21 @@ pub async fn ingest_memories(
 pub async fn get_memory(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<MemoryDto>), ApiError> {
     let services = require_memory_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
     let uuid = parse_uuid_param(&raw_id)?;
+    let id_str = uuid.to_string();
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::MemoryRead,
+        None,
+        "memory",
+        Some(&id_str),
+    )
+    .await?;
     let record = services.get.execute(MemoryId::from_uuid(uuid)).await?;
     Ok((StatusCode::OK, Json(MemoryDto::from(record))))
 }
@@ -656,7 +693,20 @@ pub async fn create_memory_version(
     Json(body): Json<CreateMemoryVersionHttpRequest>,
 ) -> Result<Response, ApiError> {
     let services = require_memory_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let approval_id = extract_approval_id(&headers)?;
     let target_uuid = parse_uuid_param(&raw_id)?;
+    let id_str = target_uuid.to_string();
+    let requires_approval = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::MemoryVersion,
+        approval_id,
+        "memory",
+        Some(&id_str),
+    )
+    .await?;
+
     let endpoint_key = format!("POST /api/v1/memories/{target_uuid}/versions");
     let request_hash = hash_request_payload(&body)?;
     let lease =
@@ -667,7 +717,17 @@ pub async fn create_memory_version(
             Err(cached_response) => return Ok(cached_response),
         };
 
-    let execution = execute_create_version(services, target_uuid, body, lease.clone()).await;
+    let execution = execute_create_version(
+        &state,
+        services,
+        caller.as_ref(),
+        requires_approval,
+        approval_id,
+        target_uuid,
+        body,
+        lease.clone(),
+    )
+    .await;
     match execution {
         Ok(payload) => Ok((StatusCode::CREATED, Json(payload)).into_response()),
         Err(err) => {
@@ -679,12 +739,18 @@ pub async fn create_memory_version(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_create_version(
+    state: &AppState,
     services: &MemoryServices,
+    caller: Option<&AuthenticatedPrincipal>,
+    requires_approval: bool,
+    approval_id: Option<ApprovalRequestId>,
     target_uuid: Uuid,
     body: CreateMemoryVersionHttpRequest,
     lease: Option<IdempotencyLease>,
 ) -> Result<CreateMemoryVersionHttpResponse, ApiError> {
+    let raw_mem_type = body.memory_type.clone();
     let memory_type = match body.memory_type {
         Some(raw) if !raw.trim().is_empty() => Some(MemoryType::from_str(&raw).map_err(|err| {
             ApiError::new(StatusCode::BAD_REQUEST, "validation_error", err.to_string())
@@ -697,29 +763,87 @@ async fn execute_create_version(
         })?,
         None => SourceKind::Manual,
     };
+    let payload_for_hash =
+        approval_payload_for_version(target_uuid, &body.content, raw_mem_type.as_deref());
+    let input = CreateMemoryVersionInput {
+        target_memory_id: MemoryId::from_uuid(target_uuid),
+        memory_type,
+        content: body.content,
+        source_type,
+        source_title: body.source_title,
+        external_ref: body.external_ref,
+        importance: body.importance,
+        confidence: body.confidence,
+        metadata: body.metadata.unwrap_or(Value::Null),
+        valid_from: body.valid_from,
+        valid_until: body.valid_until,
+        old_valid_until: body.old_valid_until,
+        supersession_reason: body.supersession_reason,
+    };
+
+    if requires_approval {
+        let sec = state
+            .security_services
+            .as_ref()
+            .ok_or_else(ApiError::internal)?;
+        let caller = caller.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "authenticated principal required",
+            )
+        })?;
+        let aid = approval_id.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::PRECONDITION_REQUIRED,
+                "approval_required",
+                "X-Approval-Id header is required",
+            )
+        })?;
+        let (source, version_input) = prepare_memory_version_inputs(input)?;
+        let source_clone = source.clone();
+        let deferred = lease.map(|lease| pallavi_application::DeferredVersionIdempotency {
+            lease,
+            status_code: StatusCode::CREATED.as_u16(),
+            format_body: Box::new(move |transition| {
+                let res = CreateMemoryVersionResult {
+                    source: source_clone,
+                    superseded_memory: transition.superseded_memory.clone(),
+                    new_version: transition.new_version.clone(),
+                    outbox_event_ids: transition.outbox_event_ids.clone(),
+                };
+                serialize_exact_json(&CreateMemoryVersionHttpResponse::from(&res))
+            }),
+        });
+        let transition = sec
+            .use_case
+            .create_memory_version_protected(
+                caller,
+                pallavi_application::ProtectedVersionCommand {
+                    target_memory_id: MemoryId::from_uuid(target_uuid),
+                    new_source: Some(&source),
+                    version_input: &version_input,
+                    idempotency: deferred,
+                    approval_id: aid,
+                    payload_for_hash: &payload_for_hash,
+                },
+            )
+            .await?;
+        return Ok(CreateMemoryVersionHttpResponse::from(
+            &CreateMemoryVersionResult {
+                source,
+                superseded_memory: transition.superseded_memory,
+                new_version: transition.new_version,
+                outbox_event_ids: transition.outbox_event_ids,
+            },
+        ));
+    }
 
     let result = services
         .create_version
-        .execute_with_idempotency(
-            CreateMemoryVersionInput {
-                target_memory_id: MemoryId::from_uuid(target_uuid),
-                memory_type,
-                content: body.content,
-                source_type,
-                source_title: body.source_title,
-                external_ref: body.external_ref,
-                importance: body.importance,
-                confidence: body.confidence,
-                metadata: body.metadata.unwrap_or(Value::Null),
-                valid_from: body.valid_from,
-                valid_until: body.valid_until,
-                old_valid_until: body.old_valid_until,
-                supersession_reason: body.supersession_reason,
-            },
-            lease,
-            StatusCode::CREATED.as_u16(),
-            |res| serialize_exact_json(&CreateMemoryVersionHttpResponse::from(res)),
-        )
+        .execute_with_idempotency(input, lease, StatusCode::CREATED.as_u16(), |res| {
+            serialize_exact_json(&CreateMemoryVersionHttpResponse::from(res))
+        })
         .await?;
 
     Ok(CreateMemoryVersionHttpResponse::from(&result))
@@ -742,9 +866,21 @@ async fn execute_create_version(
 pub async fn get_memory_history(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<MemoryHistoryHttpResponse>), ApiError> {
     let services = require_memory_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
     let uuid = parse_uuid_param(&raw_id)?;
+    let id_str = uuid.to_string();
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::MemoryRead,
+        None,
+        "memory",
+        Some(&id_str),
+    )
+    .await?;
     let history = services
         .get_history
         .execute(MemoryId::from_uuid(uuid))
@@ -780,10 +916,56 @@ pub async fn get_memory_history(
 pub async fn archive_memory(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<ArchiveMemoryHttpResponse>), ApiError> {
     let services = require_memory_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let approval_id = extract_approval_id(&headers)?;
     let uuid = parse_uuid_param(&raw_id)?;
-    let res = services.archive.execute(MemoryId::from_uuid(uuid)).await?;
+    let mid = MemoryId::from_uuid(uuid);
+    let id_str = uuid.to_string();
+    let requires_approval = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::MemoryArchive,
+        approval_id,
+        "memory",
+        Some(&id_str),
+    )
+    .await?;
+
+    let res = if requires_approval {
+        let sec = state
+            .security_services
+            .as_ref()
+            .ok_or_else(ApiError::internal)?;
+        let caller = caller.as_ref().ok_or_else(ApiError::internal)?;
+        let aid = approval_id.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::PRECONDITION_REQUIRED,
+                "approval_required",
+                "X-Approval-Id header is required",
+            )
+        })?;
+        let transition = sec
+            .use_case
+            .archive_memory_protected(caller, mid, aid)
+            .await?
+            .ok_or_else(|| {
+                ApplicationError::from(DomainError::NotFound {
+                    entity: "memory",
+                    id: mid.to_string(),
+                })
+            })?;
+        ArchiveMemoryResult {
+            memory: transition.archived_memory,
+            outbox_event_id: transition.outbox_event_id,
+            already_archived: transition.already_archived,
+        }
+    } else {
+        services.archive.execute(mid).await?
+    };
+
     Ok((
         StatusCode::OK,
         Json(ArchiveMemoryHttpResponse {
@@ -809,8 +991,19 @@ pub async fn archive_memory(
 pub async fn list_memories(
     State(state): State<AppState>,
     Query(params): Query<ListMemoriesParams>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<MemoryListHttpResponse>), ApiError> {
     let services = require_memory_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::MemoryList,
+        None,
+        "memory",
+        None,
+    )
+    .await?;
     let memory_type = match params.memory_type {
         Some(raw) if !raw.trim().is_empty() => Some(MemoryType::from_str(&raw).map_err(|err| {
             ApiError::new(StatusCode::BAD_REQUEST, "validation_error", err.to_string())
@@ -866,10 +1059,52 @@ pub async fn list_memories(
 pub async fn delete_memory(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<DeleteMemoryHttpResponse>), ApiError> {
     let services = require_memory_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let approval_id = extract_approval_id(&headers)?;
     let uuid = parse_uuid_param(&raw_id)?;
-    let event_id = services.delete.execute(MemoryId::from_uuid(uuid)).await?;
+    let mid = MemoryId::from_uuid(uuid);
+    let id_str = uuid.to_string();
+    let requires_approval = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::MemoryDelete,
+        approval_id,
+        "memory",
+        Some(&id_str),
+    )
+    .await?;
+
+    let event_id = if requires_approval {
+        let sec = state
+            .security_services
+            .as_ref()
+            .ok_or_else(ApiError::internal)?;
+        let caller = caller.as_ref().ok_or_else(ApiError::internal)?;
+        let aid = approval_id.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::PRECONDITION_REQUIRED,
+                "approval_required",
+                "X-Approval-Id header is required",
+            )
+        })?;
+        let event = OutboxEvent::memory_deleted(mid, None);
+        let deleted = sec
+            .use_case
+            .delete_memory_protected(caller, mid, aid, &event)
+            .await?;
+        if !deleted {
+            return Err(ApiError::not_found(format!("memory '{mid}' was not found")));
+        }
+        event.id
+    } else {
+        services.delete.execute(mid).await?
+    };
+
+    let _ = approval_payload_for_id("memory_id", uuid);
+
     Ok((
         StatusCode::OK,
         Json(DeleteMemoryHttpResponse {
@@ -891,8 +1126,19 @@ pub async fn delete_memory(
 )]
 pub async fn ingestion_health(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<IngestionHealthHttpResponse>), ApiError> {
     let services = require_memory_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::IndexingRead,
+        None,
+        "ingestion_health",
+        None,
+    )
+    .await?;
     let report = services.ingestion_health.execute().await;
     Ok((
         StatusCode::OK,

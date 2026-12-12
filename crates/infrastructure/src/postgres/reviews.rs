@@ -151,7 +151,7 @@ pub(super) async fn mark_reviews_stale_for_memory_tx(
             metadata: json!({ "invalidated_memory_id": mem_uuid }),
             created_at: Utc::now(),
         };
-        insert_audit_event_tx(tx, &event).await?;
+        insert_audit_event_tx(tx, &event, None).await?;
     }
 
     Ok(())
@@ -160,14 +160,18 @@ pub(super) async fn mark_reviews_stale_for_memory_tx(
 async fn insert_audit_event_tx(
     tx: &mut Transaction<'_, Postgres>,
     event: &ReviewDecisionEvent,
+    actor: Option<&ReviewActor>,
 ) -> Result<(), ApplicationError> {
+    let actor_principal_id = actor.and_then(|a| a.actor_principal_id).map(|p| p.0);
+    let actor_authenticated = actor.is_some_and(|a| a.authenticated);
     sqlx::query(
         r"
         INSERT INTO memory_review_decisions (
             id, review_id, event_kind, previous_status, new_status, decision, reason,
-            actor_id, actor_kind, target_fingerprint, candidate_fingerprint, metadata, created_at
+            actor_id, actor_kind, actor_principal_id, actor_authenticated,
+            target_fingerprint, candidate_fingerprint, metadata, created_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
         ",
     )
     .bind(event.id)
@@ -179,6 +183,8 @@ async fn insert_audit_event_tx(
     .bind(event.reason.as_deref())
     .bind(&event.actor_id)
     .bind(event.actor_kind.as_str())
+    .bind(actor_principal_id)
+    .bind(actor_authenticated)
     .bind(&event.target_fingerprint)
     .bind(&event.candidate_fingerprint)
     .bind(&event.metadata)
@@ -244,7 +250,7 @@ async fn transition_review_stale_and_commit(
         metadata: json!({ "detected_during": "resolution" }),
         created_at: Utc::now(),
     };
-    insert_audit_event_tx(&mut tx, &audit).await?;
+    insert_audit_event_tx(&mut tx, &audit, Some(actor)).await?;
     tx.commit().await.map_err(|err| {
         tracing::error!(error = %err, review_id = %review.id, "failed committing stale review invalidation");
         ApplicationError::Persistence("failed committing stale review update".to_owned())
@@ -365,9 +371,10 @@ async fn insert_relationship_tx(
         r"
         INSERT INTO memory_relationships (
             id, canonical_memory_id, duplicate_memory_id, relationship_type, source_review_id,
-            decision, explanation, actor_id, actor_kind, confirmed_at, created_at
+            decision, explanation, actor_id, actor_kind, actor_principal_id, actor_authenticated,
+            confirmed_at, created_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
         ",
     )
     .bind(rel.id.as_uuid())
@@ -379,6 +386,8 @@ async fn insert_relationship_tx(
     .bind(rel.explanation.as_deref())
     .bind(&rel.actor_id)
     .bind(rel.actor_kind.as_str())
+    .bind(actor.actor_principal_id.map(|p| p.0))
+    .bind(actor.authenticated)
     .bind(rel.confirmed_at)
     .bind(rel.created_at)
     .execute(&mut **tx)
@@ -569,6 +578,7 @@ async fn mark_changed_pair_reviews_stale_tx(
                 metadata: json!({ "reopened_by": "fingerprint_change" }),
                 created_at: Utc::now(),
             },
+            Some(actor),
         )
         .await?;
     }
@@ -1004,97 +1014,8 @@ impl MemoryReviewStore for PgMemoryReviewStore {
         cmd: ArchiveDuplicateRelationshipCommand,
         idempotency: Option<DeferredArchiveDuplicateIdempotency>,
     ) -> Result<ArchiveDuplicateRelationshipOutcome, ApplicationError> {
-        let clean_reason = normalize_optional_reason("reason", cmd.reason.as_deref())?;
         let mut tx = begin_tx(&self.pool, "archive duplicate relationship").await?;
-
-        let rel_row = sqlx::query(concat!(
-            "SELECT ",
-            relationship_select_cols!(),
-            " FROM memory_relationships WHERE id = $1 FOR UPDATE"
-        ))
-        .bind(cmd.relationship_id.as_uuid())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|err| {
-            tracing::error!(error = %err, relationship_id = %cmd.relationship_id, "failed locking relationship");
-            ApplicationError::Persistence("failed locking duplicate relationship".to_owned())
-        })?
-        .ok_or_else(|| {
-            ApplicationError::from(DomainError::NotFound {
-                entity: "memory_relationship",
-                id: cmd.relationship_id.to_string(),
-            })
-        })?;
-        let rel = map_relationship_row(&rel_row)?;
-
-        let (canon_opt, dup_opt) =
-            lock_ordered_pair_tx(&mut tx, rel.canonical_memory_id, rel.duplicate_memory_id).await?;
-        let canon = canon_opt.ok_or_else(|| {
-            ApplicationError::from(DomainError::Conflict(
-                "canonical memory no longer exists; cannot safely archive duplicate".to_owned(),
-            ))
-        })?;
-        let mut dup = dup_opt.ok_or_else(|| {
-            ApplicationError::from(DomainError::NotFound {
-                entity: "memory",
-                id: rel.duplicate_memory_id.to_string(),
-            })
-        })?;
-
-        let (already_archived, outbox_event_id) =
-            if dup.lifecycle_status == MemoryLifecycleStatus::Archived {
-                (true, None)
-            } else {
-                validate_archive_survivor_tx(&mut tx, &dup, &canon).await?;
-                dup.archive()?;
-                mark_memory_archived_tx(&mut tx, &dup).await?;
-                let ev = OutboxEvent::memory_archived(dup.id, dup.source_id);
-                insert_outbox_event_tx(&mut tx, &ev).await?;
-                mark_reviews_stale_for_memory_tx(
-                    &mut tx,
-                    dup.id,
-                    rel.source_review_id,
-                    "redundant duplicate memory was explicitly archived",
-                )
-                .await?;
-                (false, Some(ev.id))
-            };
-
-        let updated_review = if let Some(review_id) = rel.source_review_id {
-            record_archive_on_review_tx(
-                &mut tx,
-                review_id,
-                &dup,
-                clean_reason.as_deref(),
-                &cmd.actor,
-            )
-            .await?
-        } else {
-            None
-        };
-
-        let outcome = ArchiveDuplicateRelationshipOutcome {
-            relationship: rel,
-            canonical_memory: canon,
-            archived_memory: dup,
-            already_archived,
-            outbox_event_id,
-            updated_review,
-        };
-
-        if let Some(def) = idempotency {
-            let body = (def.format_body)(&outcome)?;
-            complete_idempotency_tx(
-                &mut tx,
-                &IdempotencyCompletion {
-                    lease: def.lease,
-                    status_code: def.status_code,
-                    response_body: body,
-                },
-            )
-            .await?;
-        }
-
+        let (outcome, _fps) = execute_archive_duplicate_tx(&mut tx, cmd, idempotency).await?;
         tx.commit().await.map_err(|err| {
             tracing::error!(error = %err, "failed committing duplicate archive transaction");
             ApplicationError::Persistence("failed committing duplicate archive".to_owned())
@@ -1157,6 +1078,25 @@ impl MemoryReviewStore for PgMemoryReviewStore {
         })
     }
 
+    async fn get_relationship(
+        &self,
+        relationship_id: MemoryRelationshipId,
+    ) -> Result<Option<MemoryRelationship>, ApplicationError> {
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            relationship_select_cols!(),
+            " FROM memory_relationships WHERE id = $1"
+        ))
+        .bind(relationship_id.as_uuid())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, relationship_id = %relationship_id, "failed reading duplicate relationship");
+            ApplicationError::Persistence("failed reading duplicate relationship".to_owned())
+        })?;
+        row.as_ref().map(map_relationship_row).transpose()
+    }
+
     async fn list_rescan_memory_ids(
         &self,
         target_memory_id: Option<MemoryId>,
@@ -1184,6 +1124,174 @@ impl MemoryReviewStore for PgMemoryReviewStore {
         })?;
         Ok(rows.into_iter().map(MemoryId::from_uuid).collect())
     }
+}
+
+pub(super) async fn execute_resolve_review_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    cmd: ResolveMemoryReviewCommand,
+    prepared_version: Option<PreparedReviewVersionInput>,
+    idempotency: Option<DeferredReviewIdempotency>,
+) -> Result<(ResolveMemoryReviewOutcome, Vec<(String, String)>), ApplicationError> {
+    let clean_reason = normalize_optional_reason("reason", cmd.reason.as_deref())?;
+    let review = fetch_review_for_update_tx(tx, cmd.review_id)
+        .await?
+        .ok_or_else(|| {
+            ApplicationError::from(DomainError::NotFound {
+                entity: "memory_review",
+                id: cmd.review_id.to_string(),
+            })
+        })?;
+
+    validate_review_resolution_eligibility(&review, &cmd)?;
+
+    let (Some(target_id), Some(cand_id)) = (review.target_memory_id, review.candidate_memory_id)
+    else {
+        return Err(ApplicationError::from(DomainError::Conflict(
+            "review became stale because a referenced memory was deleted".to_owned(),
+        )));
+    };
+
+    let (target_opt, cand_opt) = lock_ordered_pair_tx(tx, target_id, cand_id).await?;
+    let (Some(target_mem), Some(cand_mem)) = (target_opt, cand_opt) else {
+        return Err(ApplicationError::from(DomainError::Conflict(
+            "review became stale because a referenced memory was deleted".to_owned(),
+        )));
+    };
+
+    let live_target_fp = compute_memory_fingerprint(&target_mem);
+    let live_candidate_fp = compute_memory_fingerprint(&cand_mem);
+    if live_target_fp != review.target_fingerprint
+        || live_candidate_fp != review.candidate_fingerprint
+    {
+        return Err(ApplicationError::from(DomainError::Conflict(
+            "review became stale because one or both underlying memories changed".to_owned(),
+        )));
+    }
+    let fingerprints = vec![
+        (target_mem.id.to_string(), live_target_fp),
+        (cand_mem.id.to_string(), live_candidate_fp),
+    ];
+
+    let outcome = apply_review_decision_tx(
+        tx,
+        review,
+        target_mem,
+        cand_mem,
+        cmd,
+        clean_reason,
+        prepared_version,
+    )
+    .await?;
+
+    if let Some(def) = idempotency {
+        let body = (def.format_body)(&outcome)?;
+        complete_idempotency_tx(
+            tx,
+            &IdempotencyCompletion {
+                lease: def.lease,
+                status_code: def.status_code,
+                response_body: body,
+            },
+        )
+        .await?;
+    }
+
+    Ok((outcome, fingerprints))
+}
+
+pub(super) async fn execute_archive_duplicate_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    cmd: ArchiveDuplicateRelationshipCommand,
+    idempotency: Option<DeferredArchiveDuplicateIdempotency>,
+) -> Result<(ArchiveDuplicateRelationshipOutcome, Vec<(String, String)>), ApplicationError> {
+    let clean_reason = normalize_optional_reason("reason", cmd.reason.as_deref())?;
+    let rel_row = sqlx::query(concat!(
+        "SELECT ",
+        relationship_select_cols!(),
+        " FROM memory_relationships WHERE id = $1 FOR UPDATE"
+    ))
+    .bind(cmd.relationship_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, relationship_id = %cmd.relationship_id, "failed locking relationship");
+        ApplicationError::Persistence("failed locking duplicate relationship".to_owned())
+    })?
+    .ok_or_else(|| {
+        ApplicationError::from(DomainError::NotFound {
+            entity: "memory_relationship",
+            id: cmd.relationship_id.to_string(),
+        })
+    })?;
+    let rel = map_relationship_row(&rel_row)?;
+
+    let (canon_opt, dup_opt) =
+        lock_ordered_pair_tx(tx, rel.canonical_memory_id, rel.duplicate_memory_id).await?;
+    let canon = canon_opt.ok_or_else(|| {
+        ApplicationError::from(DomainError::Conflict(
+            "canonical memory no longer exists; cannot safely archive duplicate".to_owned(),
+        ))
+    })?;
+    let mut dup = dup_opt.ok_or_else(|| {
+        ApplicationError::from(DomainError::NotFound {
+            entity: "memory",
+            id: rel.duplicate_memory_id.to_string(),
+        })
+    })?;
+    let fingerprints = vec![
+        (canon.id.to_string(), compute_memory_fingerprint(&canon)),
+        (dup.id.to_string(), compute_memory_fingerprint(&dup)),
+    ];
+
+    let (already_archived, outbox_event_id) =
+        if dup.lifecycle_status == MemoryLifecycleStatus::Archived {
+            (true, None)
+        } else {
+            validate_archive_survivor_tx(tx, &dup, &canon).await?;
+            dup.archive()?;
+            mark_memory_archived_tx(tx, &dup).await?;
+            let ev = OutboxEvent::memory_archived(dup.id, dup.source_id);
+            insert_outbox_event_tx(tx, &ev).await?;
+            mark_reviews_stale_for_memory_tx(
+                tx,
+                dup.id,
+                rel.source_review_id,
+                "redundant duplicate memory was explicitly archived",
+            )
+            .await?;
+            (false, Some(ev.id))
+        };
+
+    let updated_review = if let Some(review_id) = rel.source_review_id {
+        record_archive_on_review_tx(tx, review_id, &dup, clean_reason.as_deref(), &cmd.actor)
+            .await?
+    } else {
+        None
+    };
+
+    let outcome = ArchiveDuplicateRelationshipOutcome {
+        relationship: rel,
+        canonical_memory: canon,
+        archived_memory: dup,
+        already_archived,
+        outbox_event_id,
+        updated_review,
+    };
+
+    if let Some(def) = idempotency {
+        let body = (def.format_body)(&outcome)?;
+        complete_idempotency_tx(
+            tx,
+            &IdempotencyCompletion {
+                lease: def.lease,
+                status_code: def.status_code,
+                response_body: body,
+            },
+        )
+        .await?;
+    }
+
+    Ok((outcome, fingerprints))
 }
 
 async fn begin_tx<'a>(
@@ -1313,6 +1421,7 @@ async fn insert_new_review_tx(
             }),
             created_at: now,
         },
+        Some(&cmd.actor),
     )
     .await?;
 
@@ -1613,6 +1722,8 @@ async fn persist_review_update_and_audit_tx(
             decision_reason = $4,
             actor_id = $5,
             actor_kind = $6,
+            actor_principal_id = $12,
+            actor_authenticated = $13,
             decided_at = $7,
             resulting_relationship_id = $8,
             resulting_version_memory_id = $9,
@@ -1633,6 +1744,8 @@ async fn persist_review_update_and_audit_tx(
     .bind(review.resulting_version_memory_id.map(|m| m.as_uuid()))
     .bind(review.archived_memory_id.map(|m| m.as_uuid()))
     .bind(review.version)
+    .bind(actor.actor_principal_id.map(|p| p.0))
+    .bind(actor.authenticated)
     .execute(&mut **tx)
     .await
     .map_err(|err| {
@@ -1660,6 +1773,7 @@ async fn persist_review_update_and_audit_tx(
             }),
             created_at: now,
         },
+        Some(actor),
     )
     .await
 }
@@ -1730,6 +1844,8 @@ async fn resolve_linked_review_for_relationship_tx(
             decision_reason = $2,
             actor_id = $3,
             actor_kind = $4,
+            actor_principal_id = $7,
+            actor_authenticated = $8,
             decided_at = $5,
             resulting_relationship_id = $6,
             version = version + 1,
@@ -1743,6 +1859,8 @@ async fn resolve_linked_review_for_relationship_tx(
     .bind(actor.actor_kind.as_str())
     .bind(now)
     .bind(rel.id.as_uuid())
+    .bind(actor.actor_principal_id.map(|p| p.0))
+    .bind(actor.authenticated)
     .execute(&mut **tx)
     .await
     .map_err(|err| {
@@ -1767,6 +1885,7 @@ async fn resolve_linked_review_for_relationship_tx(
             metadata: json!({ "relationship_id": rel.id.as_uuid() }),
             created_at: now,
         },
+        Some(actor),
     )
     .await
 }
@@ -1804,6 +1923,8 @@ async fn record_archive_on_review_tx(
             archived_memory_id = $3,
             actor_id = $4,
             actor_kind = $5,
+            actor_principal_id = $8,
+            actor_authenticated = $9,
             decided_at = $6,
             version = $7,
             updated_at = $6
@@ -1817,6 +1938,8 @@ async fn record_archive_on_review_tx(
     .bind(actor.actor_kind.as_str())
     .bind(now)
     .bind(review.version)
+    .bind(actor.actor_principal_id.map(|p| p.0))
+    .bind(actor.authenticated)
     .execute(&mut **tx)
     .await
     .map_err(|err| {
@@ -1841,6 +1964,7 @@ async fn record_archive_on_review_tx(
             metadata: json!({ "archived_memory_id": archived.id.as_uuid() }),
             created_at: now,
         },
+        Some(actor),
     )
     .await?;
 

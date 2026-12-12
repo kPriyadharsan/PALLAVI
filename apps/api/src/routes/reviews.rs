@@ -13,15 +13,19 @@ use pallavi_application::{
     ResolveMemoryReviewOutcome, ReviewVersionResolutionSpec,
 };
 use pallavi_domain::{
-    MemoryComparisonClassification, MemoryId, MemoryRelationship, MemoryRelationshipId,
-    MemoryReview, MemoryReviewDecision, MemoryReviewId, MemoryReviewStatus, MemoryType,
-    OutboxEventId, ReviewActor, ReviewDecisionEvent, SourceKind,
+    ApprovalRequestId, AuthenticatedPrincipal, MemoryComparisonClassification, MemoryId,
+    MemoryRelationship, MemoryRelationshipId, MemoryReview, MemoryReviewDecision, MemoryReviewId,
+    MemoryReviewStatus, MemoryType, OutboxEventId, PolicyAction, ReviewDecisionEvent, SourceKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
+use crate::auth::{
+    approval_payload_for_id, approval_payload_for_review_resolve, enforce_policy,
+    extract_approval_id, resolve_caller_if_enabled, resolve_review_actor,
+};
 use crate::error::{ApiError, ErrorResponse};
 use crate::routes::memories::{
     MemoryDto, acquire_idempotency_for_store, hash_request_payload, parse_uuid_param,
@@ -30,7 +34,9 @@ use crate::routes::memories::{
 use crate::routes::semantic::AnalysisEvidenceHttpDto;
 use crate::state::{AppState, ReviewServices};
 
-const LOCAL_ACTOR_TRUST_NOTE: &str = "Local-development unauthenticated reviewer identity; client authentication and agent authorization policies are not yet active.";
+const LOCAL_ACTOR_TRUST_NOTE: &str = "Local-development unauthenticated reviewer identity; client authentication and agent authorization policies are not active.";
+const AUTHENTICATED_ACTOR_TRUST_NOTE: &str =
+    "Authenticated principal resolved server-side and authorized by PolicyEngine.";
 
 /// Serialized persistent memory review suggestion record.
 #[derive(Debug, Serialize, ToSchema)]
@@ -390,10 +396,21 @@ fn require_review_services(state: &AppState) -> Result<&ReviewServices, ApiError
 )]
 pub async fn create_memory_review(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<CreateReviewHttpRequest>,
 ) -> Result<(StatusCode, Json<CreateReviewHttpResponse>), ApiError> {
     let services = require_review_services(&state)?;
-    let actor = ReviewActor::local_dev_reviewer(body.reviewer_label.as_deref())?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::ReviewRescan,
+        None,
+        "review",
+        None,
+    )
+    .await?;
+    let actor = resolve_review_actor(caller.as_ref(), body.reviewer_label.as_deref())?;
     let outcome = services
         .manager
         .create_for_pair(CreateReviewForPairInput {
@@ -438,8 +455,19 @@ pub async fn create_memory_review(
 pub async fn list_memory_reviews(
     State(state): State<AppState>,
     Query(params): Query<ListReviewsParams>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<ReviewListHttpResponse>), ApiError> {
     let services = require_review_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::ReviewRead,
+        None,
+        "review",
+        None,
+    )
+    .await?;
     let status = params
         .status
         .as_deref()
@@ -494,13 +522,30 @@ pub async fn list_memory_reviews(
 pub async fn get_memory_review(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<MemoryReviewDetailHttpResponse>), ApiError> {
     let services = require_review_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
     let review_uuid = parse_uuid_param(&raw_id)?;
+    let rid_str = review_uuid.to_string();
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::ReviewRead,
+        None,
+        "review",
+        Some(&rid_str),
+    )
+    .await?;
     let detail = services
         .manager
         .get_review(MemoryReviewId::from_uuid(review_uuid))
         .await?;
+    let actor_trust_note = if caller.is_some() {
+        AUTHENTICATED_ACTOR_TRUST_NOTE
+    } else {
+        LOCAL_ACTOR_TRUST_NOTE
+    };
 
     Ok((
         StatusCode::OK,
@@ -509,7 +554,7 @@ pub async fn get_memory_review(
             currently_stale: detail.currently_stale,
             current_target_fingerprint: detail.current_target_fingerprint,
             current_candidate_fingerprint: detail.current_candidate_fingerprint,
-            actor_trust_note: LOCAL_ACTOR_TRUST_NOTE,
+            actor_trust_note,
             decision_history: detail
                 .decision_history
                 .iter()
@@ -543,7 +588,22 @@ pub async fn resolve_memory_review(
     Json(body): Json<ResolveReviewHttpRequest>,
 ) -> Result<Response, ApiError> {
     let services = require_review_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let approval_id = extract_approval_id(&headers)?;
     let review_uuid = parse_uuid_param(&raw_id)?;
+    let decision = MemoryReviewDecision::from_str(&body.decision)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "validation_error", e.to_string()))?;
+    let rid_str = review_uuid.to_string();
+    let requires_approval = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::ReviewResolve(decision),
+        approval_id,
+        "review",
+        Some(&rid_str),
+    )
+    .await?;
+
     let endpoint_key = format!("POST /api/v1/memories/reviews/{review_uuid}/resolve");
     let request_hash = hash_request_payload(&body)?;
     let lease = match acquire_idempotency_for_store(
@@ -558,7 +618,18 @@ pub async fn resolve_memory_review(
         Err(cached_response) => return Ok(cached_response),
     };
 
-    let execution = execute_resolve_review(services, review_uuid, body, lease.clone()).await;
+    let execution = execute_resolve_review(
+        &state,
+        services,
+        caller.as_ref(),
+        requires_approval,
+        approval_id,
+        review_uuid,
+        decision,
+        body,
+        lease.clone(),
+    )
+    .await;
     match execution {
         Ok(payload) => Ok((StatusCode::OK, Json(payload)).into_response()),
         Err(err) => {
@@ -570,42 +641,66 @@ pub async fn resolve_memory_review(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_resolve_review(
+    state: &AppState,
     services: &ReviewServices,
+    caller: Option<&AuthenticatedPrincipal>,
+    requires_approval: bool,
+    approval_id: Option<ApprovalRequestId>,
     review_uuid: Uuid,
+    decision: MemoryReviewDecision,
     body: ResolveReviewHttpRequest,
     lease: Option<pallavi_application::IdempotencyLease>,
 ) -> Result<ResolveReviewHttpResponse, ApiError> {
-    let decision = MemoryReviewDecision::from_str(&body.decision)
-        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "validation_error", e.to_string()))?;
-    let actor = ReviewActor::local_dev_reviewer(body.reviewer_label.as_deref())?;
+    let actor = resolve_review_actor(caller, body.reviewer_label.as_deref())?;
     let version_update = body
         .version_update
         .map(parse_version_resolution_spec)
         .transpose()?;
+    let payload_for_hash = approval_payload_for_review_resolve(
+        review_uuid,
+        decision.as_str(),
+        body.canonical_memory_id,
+        body.archive_memory_id,
+    );
 
     let idempotency = lease.map(|lease| DeferredReviewIdempotency {
         lease,
         status_code: StatusCode::OK.as_u16(),
         format_body: Box::new(|out| serialize_exact_json(&ResolveReviewHttpResponse::from(out))),
     });
+    let cmd = ResolveMemoryReviewCommand {
+        review_id: MemoryReviewId::from_uuid(review_uuid),
+        decision,
+        actor,
+        reason: body.reason,
+        expected_version: body.expected_version,
+        canonical_memory_id: body.canonical_memory_id.map(MemoryId::from_uuid),
+        archive_memory_id: body.archive_memory_id.map(MemoryId::from_uuid),
+        version_update,
+    };
 
-    let outcome = services
-        .manager
-        .resolve_review(
-            ResolveMemoryReviewCommand {
-                review_id: MemoryReviewId::from_uuid(review_uuid),
-                decision,
-                actor,
-                reason: body.reason,
-                expected_version: body.expected_version,
-                canonical_memory_id: body.canonical_memory_id.map(MemoryId::from_uuid),
-                archive_memory_id: body.archive_memory_id.map(MemoryId::from_uuid),
-                version_update,
-            },
-            idempotency,
-        )
-        .await?;
+    let outcome = if requires_approval {
+        let sec = state
+            .security_services
+            .as_ref()
+            .ok_or_else(ApiError::internal)?;
+        let caller = caller.ok_or_else(ApiError::internal)?;
+        let aid = approval_id.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::PRECONDITION_REQUIRED,
+                "approval_required",
+                "X-Approval-Id header is required",
+            )
+        })?;
+        let prepared = services.manager.prepare_resolution_version(&cmd).await?;
+        sec.use_case
+            .resolve_review_protected(caller, cmd, prepared, idempotency, aid, &payload_for_hash)
+            .await?
+    } else {
+        services.manager.resolve_review(cmd, idempotency).await?
+    };
 
     Ok(ResolveReviewHttpResponse::from(&outcome))
 }
@@ -655,10 +750,21 @@ fn parse_version_resolution_spec(
 )]
 pub async fn rescan_stale_reviews(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<RescanReviewsHttpRequest>,
 ) -> Result<(StatusCode, Json<RescanReviewsHttpResponse>), ApiError> {
     let services = require_review_services(&state)?;
-    let actor = ReviewActor::local_dev_reviewer(body.reviewer_label.as_deref())?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::ReviewRescan,
+        None,
+        "review",
+        None,
+    )
+    .await?;
+    let actor = resolve_review_actor(caller.as_ref(), body.reviewer_label.as_deref())?;
     let report = services
         .rescan
         .execute(RescanReviewsInput {
@@ -706,6 +812,17 @@ pub async fn create_duplicate_relationship(
     Json(body): Json<CreateDuplicateRelationshipHttpRequest>,
 ) -> Result<Response, ApiError> {
     let services = require_review_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let approval_id = extract_approval_id(&headers)?;
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::ReviewResolve(MemoryReviewDecision::ConfirmedDuplicate),
+        approval_id,
+        "relationship",
+        None,
+    )
+    .await?;
     let request_hash = hash_request_payload(&body)?;
     let lease = match acquire_idempotency_for_store(
         services.idempotency.as_ref(),
@@ -719,7 +836,7 @@ pub async fn create_duplicate_relationship(
         Err(cached_response) => return Ok(cached_response),
     };
 
-    let execution = execute_create_duplicate(services, body, lease.clone()).await;
+    let execution = execute_create_duplicate(services, caller.as_ref(), body, lease.clone()).await;
     match execution {
         Ok(payload) => Ok((StatusCode::CREATED, Json(payload)).into_response()),
         Err(err) => {
@@ -733,18 +850,24 @@ pub async fn create_duplicate_relationship(
 
 async fn execute_create_duplicate(
     services: &ReviewServices,
+    caller: Option<&AuthenticatedPrincipal>,
     body: CreateDuplicateRelationshipHttpRequest,
     lease: Option<pallavi_application::IdempotencyLease>,
 ) -> Result<CreateDuplicateRelationshipHttpResponse, ApiError> {
-    let actor = ReviewActor::local_dev_reviewer(body.reviewer_label.as_deref())?;
+    let actor = resolve_review_actor(caller, body.reviewer_label.as_deref())?;
+    let trust_note = if caller.is_some() {
+        AUTHENTICATED_ACTOR_TRUST_NOTE
+    } else {
+        LOCAL_ACTOR_TRUST_NOTE
+    };
     let idempotency = lease.map(|lease| DeferredRelationshipIdempotency {
         lease,
         status_code: StatusCode::CREATED.as_u16(),
-        format_body: Box::new(|rel| {
+        format_body: Box::new(move |rel| {
             serialize_exact_json(&CreateDuplicateRelationshipHttpResponse {
                 relationship: MemoryRelationshipDto::from(rel),
                 archived_automatically: false,
-                actor_trust_note: LOCAL_ACTOR_TRUST_NOTE,
+                actor_trust_note: trust_note,
             })
         }),
     });
@@ -766,7 +889,7 @@ async fn execute_create_duplicate(
     Ok(CreateDuplicateRelationshipHttpResponse {
         relationship: MemoryRelationshipDto::from(&rel),
         archived_automatically: false,
-        actor_trust_note: LOCAL_ACTOR_TRUST_NOTE,
+        actor_trust_note: trust_note,
     })
 }
 
@@ -794,7 +917,20 @@ pub async fn archive_duplicate_relationship(
     body: Option<Json<ArchiveDuplicateRelationshipHttpRequest>>,
 ) -> Result<Response, ApiError> {
     let services = require_review_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let approval_id = extract_approval_id(&headers)?;
     let rel_uuid = parse_uuid_param(&raw_id)?;
+    let rel_str = rel_uuid.to_string();
+    let requires_approval = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::DuplicateArchive,
+        approval_id,
+        "relationship",
+        Some(&rel_str),
+    )
+    .await?;
+
     let payload = body.map(|j| j.0).unwrap_or_default();
     let endpoint_key = format!("POST /api/v1/memories/duplicates/{rel_uuid}/archive");
     let request_hash = hash_request_payload(&payload)?;
@@ -810,7 +946,17 @@ pub async fn archive_duplicate_relationship(
         Err(cached_response) => return Ok(cached_response),
     };
 
-    let execution = execute_archive_duplicate(services, rel_uuid, payload, lease.clone()).await;
+    let execution = execute_archive_duplicate(
+        &state,
+        services,
+        caller.as_ref(),
+        requires_approval,
+        approval_id,
+        rel_uuid,
+        payload,
+        lease.clone(),
+    )
+    .await;
     match execution {
         Ok(resp) => Ok((StatusCode::OK, Json(resp)).into_response()),
         Err(err) => {
@@ -822,13 +968,19 @@ pub async fn archive_duplicate_relationship(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_archive_duplicate(
+    state: &AppState,
     services: &ReviewServices,
+    caller: Option<&AuthenticatedPrincipal>,
+    requires_approval: bool,
+    approval_id: Option<ApprovalRequestId>,
     rel_uuid: Uuid,
     body: ArchiveDuplicateRelationshipHttpRequest,
     lease: Option<pallavi_application::IdempotencyLease>,
 ) -> Result<ArchiveDuplicateRelationshipHttpResponse, ApiError> {
-    let actor = ReviewActor::local_dev_reviewer(body.reviewer_label.as_deref())?;
+    let actor = resolve_review_actor(caller, body.reviewer_label.as_deref())?;
+    let payload_for_hash = approval_payload_for_id("relationship_id", rel_uuid);
     let idempotency = lease.map(|lease| DeferredArchiveDuplicateIdempotency {
         lease,
         status_code: StatusCode::OK.as_u16(),
@@ -836,18 +988,34 @@ async fn execute_archive_duplicate(
             serialize_exact_json(&ArchiveDuplicateRelationshipHttpResponse::from(out))
         }),
     });
+    let cmd = ArchiveDuplicateRelationshipCommand {
+        relationship_id: MemoryRelationshipId::from_uuid(rel_uuid),
+        actor,
+        reason: body.reason,
+    };
 
-    let outcome = services
-        .manager
-        .archive_duplicate_relationship(
-            ArchiveDuplicateRelationshipCommand {
-                relationship_id: MemoryRelationshipId::from_uuid(rel_uuid),
-                actor,
-                reason: body.reason,
-            },
-            idempotency,
-        )
-        .await?;
+    let outcome = if requires_approval {
+        let sec = state
+            .security_services
+            .as_ref()
+            .ok_or_else(ApiError::internal)?;
+        let caller = caller.ok_or_else(ApiError::internal)?;
+        let aid = approval_id.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::PRECONDITION_REQUIRED,
+                "approval_required",
+                "X-Approval-Id header is required",
+            )
+        })?;
+        sec.use_case
+            .archive_duplicate_protected(caller, cmd, idempotency, aid, &payload_for_hash)
+            .await?
+    } else {
+        services
+            .manager
+            .archive_duplicate_relationship(cmd, idempotency)
+            .await?
+    };
 
     Ok(ArchiveDuplicateRelationshipHttpResponse::from(&outcome))
 }
@@ -867,9 +1035,21 @@ async fn execute_archive_duplicate(
 pub async fn list_memory_relationships(
     State(state): State<AppState>,
     Path(raw_id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<MemoryRelationshipsHttpResponse>), ApiError> {
     let services = require_review_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
     let mem_uuid = parse_uuid_param(&raw_id)?;
+    let mid_str = mem_uuid.to_string();
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::ReviewRead,
+        None,
+        "memory",
+        Some(&mid_str),
+    )
+    .await?;
     let summary = services
         .manager
         .list_relationships(MemoryId::from_uuid(mem_uuid))

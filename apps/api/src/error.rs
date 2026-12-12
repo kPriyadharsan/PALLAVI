@@ -110,6 +110,15 @@ impl From<ApplicationError> for ApiError {
             ApplicationError::IdempotencyConflict(msg) => {
                 Self::new(StatusCode::CONFLICT, "idempotency_conflict", msg)
             }
+            ApplicationError::Unauthorized(msg) => {
+                Self::new(StatusCode::UNAUTHORIZED, "unauthorized", msg)
+            }
+            ApplicationError::Forbidden(msg) => Self::new(StatusCode::FORBIDDEN, "forbidden", msg),
+            ApplicationError::ApprovalRequired { action, reason } => Self::new(
+                StatusCode::PRECONDITION_REQUIRED,
+                "approval_required",
+                format!("action '{action}' requires human approval: {reason}"),
+            ),
             ApplicationError::ExternalService(ref msg) => {
                 tracing::error!(error = %msg, "external service error handled by API");
                 Self::new(

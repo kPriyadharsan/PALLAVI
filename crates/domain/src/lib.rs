@@ -10,6 +10,7 @@ pub mod error;
 pub mod memory;
 pub mod outbox;
 pub mod review;
+pub mod security;
 pub mod source;
 pub mod validation;
 
@@ -39,6 +40,14 @@ pub use review::{
     MemoryReviewDecision, MemoryReviewId, MemoryReviewStatus, OrderedMemoryPair, ReviewActor,
     ReviewActorKind, ReviewAuditEventKind, ReviewDecisionEvent, compute_memory_fingerprint,
     normalize_optional_reason,
+};
+pub use security::{
+    API_TOKEN_PREFIX, ApiCredential, ApprovalRequest, ApprovalRequestId, ApprovalStatus,
+    AuthenticatedPrincipal, Capability, CredentialId, CredentialStatus, GeneratedToken,
+    PolicyAction, PolicyDecision, PolicyEngine, Principal, PrincipalId, PrincipalStatus,
+    PrincipalType, RoleTemplate, SecurityAuditEvent, SecurityAuditEventId, SecurityAuditOutcome,
+    generate_api_token, hash_api_token, intersect_capabilities, sha256_canonical_json,
+    validate_external_key, verify_api_token_hash,
 };
 pub use source::{MemorySource, MemorySourceId, NewMemorySource, SourceKind};
 pub use validation::validate_collection_name;

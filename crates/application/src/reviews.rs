@@ -261,6 +261,13 @@ pub trait MemoryReviewStore: Send + Sync {
         memory_id: MemoryId,
     ) -> Result<MemoryRelationshipsSummary, ApplicationError>;
 
+    async fn get_relationship(
+        &self,
+        _relationship_id: MemoryRelationshipId,
+    ) -> Result<Option<MemoryRelationship>, ApplicationError> {
+        Ok(None)
+    }
+
     async fn list_rescan_memory_ids(
         &self,
         target_memory_id: Option<MemoryId>,
@@ -382,11 +389,10 @@ impl ReviewManagementUseCase {
             })
     }
 
-    pub async fn resolve_review(
+    pub async fn prepare_resolution_version(
         &self,
-        cmd: ResolveMemoryReviewCommand,
-        idempotency: Option<DeferredReviewIdempotency>,
-    ) -> Result<ResolveMemoryReviewOutcome, ApplicationError> {
+        cmd: &ResolveMemoryReviewCommand,
+    ) -> Result<Option<PreparedReviewVersionInput>, ApplicationError> {
         if cmd.decision == MemoryReviewDecision::Dismissed
             && normalize_optional_reason("reason", cmd.reason.as_deref())?.is_none()
         {
@@ -395,43 +401,56 @@ impl ReviewManagementUseCase {
             )));
         }
 
-        let prepared_version = if cmd.decision == MemoryReviewDecision::CreateNewVersion {
-            let spec = cmd.version_update.as_ref().ok_or_else(|| {
-                ApplicationError::from(DomainError::Validation(
-                    "version_update payload is required for create_new_version decision".to_owned(),
+        if cmd.decision != MemoryReviewDecision::CreateNewVersion {
+            return Ok(None);
+        }
+
+        let spec = cmd.version_update.as_ref().ok_or_else(|| {
+            ApplicationError::from(DomainError::Validation(
+                "version_update payload is required for create_new_version decision".to_owned(),
+            ))
+        })?;
+        let detail = self.get_review(cmd.review_id).await?;
+        let default_target = detail
+            .review
+            .candidate_memory_id
+            .or(detail.review.target_memory_id)
+            .ok_or_else(|| {
+                ApplicationError::from(DomainError::Conflict(
+                    "review no longer references an active memory to supersede".to_owned(),
                 ))
             })?;
-            let detail = self.get_review(cmd.review_id).await?;
-            let default_target = detail
-                .review
-                .candidate_memory_id
-                .or(detail.review.target_memory_id)
-                .ok_or_else(|| {
-                    ApplicationError::from(DomainError::Conflict(
-                        "review no longer references an active memory to supersede".to_owned(),
-                    ))
-                })?;
-            let supersede_id = spec.supersede_memory_id.unwrap_or(default_target);
-            if Some(supersede_id) != detail.review.target_memory_id
-                && Some(supersede_id) != detail.review.candidate_memory_id
-            {
-                return Err(ApplicationError::from(DomainError::Validation(
-                    "supersede_memory_id must reference one of the two reviewed memories"
-                        .to_owned(),
-                )));
-            }
-            Some(prepare_review_version_input(
-                cmd.review_id,
-                supersede_id,
-                spec,
-            )?)
-        } else {
-            None
-        };
+        let supersede_id = spec.supersede_memory_id.unwrap_or(default_target);
+        if Some(supersede_id) != detail.review.target_memory_id
+            && Some(supersede_id) != detail.review.candidate_memory_id
+        {
+            return Err(ApplicationError::from(DomainError::Validation(
+                "supersede_memory_id must reference one of the two reviewed memories".to_owned(),
+            )));
+        }
+        Ok(Some(prepare_review_version_input(
+            cmd.review_id,
+            supersede_id,
+            spec,
+        )?))
+    }
 
+    pub async fn resolve_review(
+        &self,
+        cmd: ResolveMemoryReviewCommand,
+        idempotency: Option<DeferredReviewIdempotency>,
+    ) -> Result<ResolveMemoryReviewOutcome, ApplicationError> {
+        let prepared_version = self.prepare_resolution_version(&cmd).await?;
         self.review_store
             .resolve_review(cmd, prepared_version, idempotency)
             .await
+    }
+
+    pub async fn get_relationship(
+        &self,
+        relationship_id: MemoryRelationshipId,
+    ) -> Result<Option<MemoryRelationship>, ApplicationError> {
+        self.review_store.get_relationship(relationship_id).await
     }
 
     pub async fn create_duplicate_relationship(

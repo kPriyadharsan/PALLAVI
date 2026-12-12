@@ -1,5 +1,6 @@
 //! PALLAVI HTTP API application crate.
 
+pub mod auth;
 pub mod error;
 pub mod middleware;
 pub mod openapi;
@@ -8,7 +9,7 @@ pub mod state;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use pallavi_domain::max_http_body_bytes_for_limit;
 use pallavi_infrastructure::CorsConfig;
 use std::time::Duration;
@@ -17,7 +18,7 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::middleware::apply_http_middleware;
 use crate::openapi::ApiDoc;
-use crate::routes::{health, memories, reviews, semantic};
+use crate::routes::{health, memories, reviews, security, semantic};
 use crate::state::AppState;
 
 /// Builds the full versioned Axum router including middleware and OpenAPI/Swagger UI.
@@ -80,6 +81,42 @@ pub fn build_router(
         )
         .route("/memories/{id}/history", get(memories::get_memory_history))
         .route("/memories/{id}/archive", post(memories::archive_memory))
+        .route("/security/me", get(security::get_caller_identity))
+        .route(
+            "/security/principals",
+            get(security::list_principals).post(security::create_principal),
+        )
+        .route(
+            "/security/principals/{id}/capabilities",
+            put(security::update_principal_capabilities),
+        )
+        .route(
+            "/security/principals/{id}/credentials",
+            get(security::list_principal_credentials),
+        )
+        .route("/security/credentials", post(security::create_credential))
+        .route(
+            "/security/credentials/{id}/rotate",
+            post(security::rotate_credential),
+        )
+        .route(
+            "/security/credentials/{id}/revoke",
+            post(security::revoke_credential),
+        )
+        .route(
+            "/security/approvals",
+            get(security::list_approvals).post(security::create_approval),
+        )
+        .route("/security/approvals/{id}", get(security::get_approval))
+        .route(
+            "/security/approvals/{id}/approve",
+            post(security::approve_request),
+        )
+        .route(
+            "/security/approvals/{id}/reject",
+            post(security::reject_request),
+        )
+        .route("/security/audit", get(security::list_audit_events))
         .layer(DefaultBodyLimit::max(max_body_bytes));
 
     let router = Router::new()

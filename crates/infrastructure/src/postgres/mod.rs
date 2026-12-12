@@ -1,6 +1,7 @@
 pub mod idempotency;
 pub mod outbox;
 pub mod reviews;
+pub mod security;
 
 use std::str::FromStr;
 use std::time::Instant;
@@ -30,6 +31,7 @@ use crate::postgres::reviews::mark_reviews_stale_for_memory_tx;
 pub use idempotency::PgIdempotencyStore;
 pub use outbox::PgOutboxRepository;
 pub use reviews::PgMemoryReviewStore;
+pub use security::PgSecurityStore;
 
 /// Establishes an eager PostgreSQL connection pool with explicit sizing and timeouts.
 pub async fn connect_pool(config: &DatabaseConfig) -> Result<PgPool, ApplicationError> {
@@ -422,70 +424,18 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
             tracing::error!(error = %err, "failed beginning version update transaction");
             ApplicationError::Persistence("failed to start database transaction".to_owned())
         })?;
-
-        let mut old_record = fetch_memory_for_update_tx(&mut tx, target_memory_id)
-            .await?
-            .ok_or_else(|| {
-                ApplicationError::from(DomainError::NotFound {
-                    entity: "memory",
-                    id: target_memory_id.to_string(),
-                })
-            })?;
-        if !old_record.is_active() {
-            tx.rollback().await.ok();
-            return Err(ApplicationError::from(DomainError::Conflict(format!(
-                "memory {} is in '{}' state and cannot be superseded",
-                old_record.id,
-                old_record.lifecycle_status.as_str()
-            ))));
-        }
-
-        let new_version = old_record.supersede_with_new_version(version_input.clone())?;
-
-        if let Some(src) = new_source {
-            insert_source_tx(&mut tx, src).await?;
-        }
-        insert_memory_tx(&mut tx, &new_version).await?;
-        mark_memory_superseded_tx(&mut tx, &old_record, new_version.id).await?;
-
-        let sup_event = OutboxEvent::memory_superseded(
-            old_record.id,
-            old_record.source_id,
-            new_version.id,
-            old_record.supersession_reason.as_deref(),
-        );
-        let created_event = OutboxEvent::memory_created(&new_version);
-        insert_outbox_event_tx(&mut tx, &sup_event).await?;
-        insert_outbox_event_tx(&mut tx, &created_event).await?;
-        mark_reviews_stale_for_memory_tx(
+        let transition = create_memory_version_tx(
             &mut tx,
-            old_record.id,
-            None,
-            "target memory was superseded by a newer version",
+            target_memory_id,
+            new_source,
+            version_input,
+            idempotency,
         )
         .await?;
-
-        let transition = MemoryVersionTransition {
-            superseded_memory: old_record,
-            new_version,
-            outbox_event_ids: vec![sup_event.id, created_event.id],
-        };
-
-        if let Some(def) = idempotency {
-            let body = (def.format_body)(&transition)?;
-            let completion = IdempotencyCompletion {
-                lease: def.lease,
-                status_code: def.status_code,
-                response_body: body,
-            };
-            complete_idempotency_tx(&mut tx, &completion).await?;
-        }
-
         tx.commit().await.map_err(|err| {
             tracing::error!(error = %err, target_memory_id = %target_memory_id, "failed committing version transaction");
             ApplicationError::Persistence("failed committing version transaction".to_owned())
         })?;
-
         Ok(transition)
     }
 
@@ -497,49 +447,15 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
             tracing::error!(error = %err, "failed beginning archive transaction");
             ApplicationError::Persistence("failed to start database transaction".to_owned())
         })?;
-
-        let Some(mut record) = fetch_memory_for_update_tx(&mut tx, memory_id).await? else {
+        let Some(transition) = archive_memory_with_event_tx(&mut tx, memory_id).await? else {
             tx.rollback().await.ok();
             return Ok(None);
         };
-        if record.lifecycle_status == MemoryLifecycleStatus::Archived {
-            tx.commit().await.ok();
-            return Ok(Some(MemoryArchiveTransition {
-                archived_memory: record,
-                outbox_event_id: None,
-                already_archived: true,
-            }));
-        }
-        if record.lifecycle_status == MemoryLifecycleStatus::Superseded {
-            tx.rollback().await.ok();
-            return Err(ApplicationError::from(DomainError::Conflict(
-                "cannot archive a superseded historical memory version".to_owned(),
-            )));
-        }
-
-        record.archive()?;
-        mark_memory_archived_tx(&mut tx, &record).await?;
-
-        let event = OutboxEvent::memory_archived(record.id, record.source_id);
-        insert_outbox_event_tx(&mut tx, &event).await?;
-        mark_reviews_stale_for_memory_tx(
-            &mut tx,
-            record.id,
-            None,
-            "underlying memory was archived",
-        )
-        .await?;
-
         tx.commit().await.map_err(|err| {
             tracing::error!(error = %err, memory_id = %memory_id, "failed committing archive transaction");
             ApplicationError::Persistence("failed committing archive transaction".to_owned())
         })?;
-
-        Ok(Some(MemoryArchiveTransition {
-            archived_memory: record,
-            outbox_event_id: Some(event.id),
-            already_archived: false,
-        }))
+        Ok(Some(transition))
     }
 
     async fn delete_memory_with_event(
@@ -551,38 +467,148 @@ impl TransactionalMemoryStore for PgTransactionalMemoryStore {
             tracing::error!(error = %err, "failed beginning delete transaction");
             ApplicationError::Persistence("failed to start database transaction".to_owned())
         })?;
-
-        mark_reviews_stale_for_memory_tx(
-            &mut tx,
-            memory_id,
-            None,
-            "underlying memory was explicitly deleted",
-        )
-        .await?;
-
-        let result = sqlx::query("DELETE FROM memories WHERE id = $1")
-            .bind(memory_id.as_uuid())
-            .execute(&mut *tx)
-            .await
-            .map_err(|err| {
-                tracing::error!(error = %err, memory_id = %memory_id, "failed deleting memory in transaction");
-                ApplicationError::Persistence("failed to delete memory record".to_owned())
-            })?;
-
-        if result.rows_affected() == 0 {
+        let deleted = delete_memory_with_event_tx(&mut tx, memory_id, event).await?;
+        if !deleted {
             tx.rollback().await.ok();
             return Ok(false);
         }
-
-        insert_outbox_event_tx(&mut tx, event).await?;
-
         tx.commit().await.map_err(|err| {
             tracing::error!(error = %err, memory_id = %memory_id, "failed committing delete transaction");
             ApplicationError::Persistence("failed to commit delete transaction".to_owned())
         })?;
-
         Ok(true)
     }
+}
+
+pub(super) async fn create_memory_version_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    target_memory_id: MemoryId,
+    new_source: Option<&MemorySource>,
+    version_input: &NewVersionInput,
+    idempotency: Option<DeferredVersionIdempotency>,
+) -> Result<MemoryVersionTransition, ApplicationError> {
+    let mut old_record = fetch_memory_for_update_tx(tx, target_memory_id)
+        .await?
+        .ok_or_else(|| {
+            ApplicationError::from(DomainError::NotFound {
+                entity: "memory",
+                id: target_memory_id.to_string(),
+            })
+        })?;
+    if !old_record.is_active() {
+        return Err(ApplicationError::from(DomainError::Conflict(format!(
+            "memory {} is in '{}' state and cannot be superseded",
+            old_record.id,
+            old_record.lifecycle_status.as_str()
+        ))));
+    }
+
+    let new_version = old_record.supersede_with_new_version(version_input.clone())?;
+
+    if let Some(src) = new_source {
+        insert_source_tx(tx, src).await?;
+    }
+    insert_memory_tx(tx, &new_version).await?;
+    mark_memory_superseded_tx(tx, &old_record, new_version.id).await?;
+
+    let sup_event = OutboxEvent::memory_superseded(
+        old_record.id,
+        old_record.source_id,
+        new_version.id,
+        old_record.supersession_reason.as_deref(),
+    );
+    let created_event = OutboxEvent::memory_created(&new_version);
+    insert_outbox_event_tx(tx, &sup_event).await?;
+    insert_outbox_event_tx(tx, &created_event).await?;
+    mark_reviews_stale_for_memory_tx(
+        tx,
+        old_record.id,
+        None,
+        "target memory was superseded by a newer version",
+    )
+    .await?;
+
+    let transition = MemoryVersionTransition {
+        superseded_memory: old_record,
+        new_version,
+        outbox_event_ids: vec![sup_event.id, created_event.id],
+    };
+
+    if let Some(def) = idempotency {
+        let body = (def.format_body)(&transition)?;
+        let completion = IdempotencyCompletion {
+            lease: def.lease,
+            status_code: def.status_code,
+            response_body: body,
+        };
+        complete_idempotency_tx(tx, &completion).await?;
+    }
+
+    Ok(transition)
+}
+
+pub(super) async fn archive_memory_with_event_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    memory_id: MemoryId,
+) -> Result<Option<MemoryArchiveTransition>, ApplicationError> {
+    let Some(mut record) = fetch_memory_for_update_tx(tx, memory_id).await? else {
+        return Ok(None);
+    };
+    if record.lifecycle_status == MemoryLifecycleStatus::Archived {
+        return Ok(Some(MemoryArchiveTransition {
+            archived_memory: record,
+            outbox_event_id: None,
+            already_archived: true,
+        }));
+    }
+    if record.lifecycle_status == MemoryLifecycleStatus::Superseded {
+        return Err(ApplicationError::from(DomainError::Conflict(
+            "cannot archive a superseded historical memory version".to_owned(),
+        )));
+    }
+
+    record.archive()?;
+    mark_memory_archived_tx(tx, &record).await?;
+
+    let event = OutboxEvent::memory_archived(record.id, record.source_id);
+    insert_outbox_event_tx(tx, &event).await?;
+    mark_reviews_stale_for_memory_tx(tx, record.id, None, "underlying memory was archived").await?;
+
+    Ok(Some(MemoryArchiveTransition {
+        archived_memory: record,
+        outbox_event_id: Some(event.id),
+        already_archived: false,
+    }))
+}
+
+pub(super) async fn delete_memory_with_event_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    memory_id: MemoryId,
+    event: &OutboxEvent,
+) -> Result<bool, ApplicationError> {
+    mark_reviews_stale_for_memory_tx(
+        tx,
+        memory_id,
+        None,
+        "underlying memory was explicitly deleted",
+    )
+    .await?;
+
+    let result = sqlx::query("DELETE FROM memories WHERE id = $1")
+        .bind(memory_id.as_uuid())
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = %err, memory_id = %memory_id, "failed deleting memory in transaction");
+            ApplicationError::Persistence("failed to delete memory record".to_owned())
+        })?;
+
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
+
+    insert_outbox_event_tx(tx, event).await?;
+    Ok(true)
 }
 
 /// Parameterized `SQLx` implementation of [`MemoryRepository`].

@@ -13,6 +13,7 @@ use crate::analysis::{
 use crate::document::sha256_hex;
 use crate::error::DomainError;
 use crate::memory::{MemoryId, MemoryRecord};
+use crate::security::{AuthenticatedPrincipal, PrincipalId, PrincipalType};
 use crate::validation::{MAX_LABEL_CHARS, MAX_MEMORY_CONTENT_CHARS, validate_non_empty_text};
 
 /// Strongly typed identifier for a persistent [`MemoryReview`] record.
@@ -263,16 +264,40 @@ impl FromStr for ReviewActorKind {
 
 /// Auditable actor context recorded with every review decision.
 ///
-/// While public API authentication is unimplemented, HTTP callers are coerced to unauthenticated
-/// [`ReviewActorKind::LocalDevReviewer`] rather than trusting arbitrary request-body identities.
+/// Authenticated requests bind to [`ReviewActor::from_authenticated_principal`]. Unauthenticated
+/// local development mode (when explicitly disabled on loopback) coerces callers to
+/// [`ReviewActorKind::LocalDevReviewer`] with `authenticated = false` rather than trusting
+/// arbitrary request-body identities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewActor {
     pub actor_id: String,
     pub actor_kind: ReviewActorKind,
     pub authenticated: bool,
+    pub actor_principal_id: Option<PrincipalId>,
 }
 
 impl ReviewActor {
+    /// Builds an authenticated reviewer identity directly from a verified [`AuthenticatedPrincipal`].
+    pub fn from_authenticated_principal(
+        principal: &AuthenticatedPrincipal,
+    ) -> Result<Self, DomainError> {
+        let actor_kind = match principal.principal_type {
+            PrincipalType::Human => ReviewActorKind::HumanUser,
+            PrincipalType::Agent => ReviewActorKind::AgentSystem,
+            PrincipalType::Service => {
+                return Err(DomainError::Validation(
+                    "service principals cannot act as memory review actors".to_owned(),
+                ));
+            }
+        };
+        Ok(Self {
+            actor_id: principal.external_key.clone(),
+            actor_kind,
+            authenticated: true,
+            actor_principal_id: Some(principal.principal_id),
+        })
+    }
+
     /// Builds an unauthenticated local-development reviewer identity for loopback API requests.
     pub fn local_dev_reviewer(label: Option<&str>) -> Result<Self, DomainError> {
         let cleaned = match label.map(str::trim).filter(|s| !s.is_empty()) {
@@ -283,6 +308,7 @@ impl ReviewActor {
             actor_id: cleaned,
             actor_kind: ReviewActorKind::LocalDevReviewer,
             authenticated: false,
+            actor_principal_id: None,
         })
     }
 }

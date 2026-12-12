@@ -26,6 +26,17 @@ use crate::routes::reviews::{
     ResolveReviewHttpResponse, ResolveReviewVersionHttpSpec, ReviewDecisionEventDto,
     ReviewListHttpResponse,
 };
+use crate::routes::security::{
+    __path_approve_request, __path_create_approval, __path_create_credential,
+    __path_create_principal, __path_get_approval, __path_get_caller_identity,
+    __path_list_approvals, __path_list_audit_events, __path_list_principal_credentials,
+    __path_list_principals, __path_reject_request, __path_revoke_credential,
+    __path_rotate_credential, __path_update_principal_capabilities, ApprovalRequestDto,
+    CallerIdentityHttpResponse, CreateApprovalHttpRequest, CreateCredentialHttpRequest,
+    CreatePrincipalHttpRequest, CredentialDto, DecideApprovalHttpRequest,
+    IssuedCredentialHttpResponse, PrincipalDto, RevokeCredentialHttpRequest,
+    RotateCredentialHttpRequest, SecurityAuditEventDto, UpdatePrincipalCapabilitiesHttpRequest,
+};
 use crate::routes::semantic::{
     __path_analyze_memory, __path_assemble_context, __path_indexing_health,
     __path_reindex_memories, __path_search_memories, AnalysisClassificationSummaryHttpDto,
@@ -44,13 +55,14 @@ use crate::routes::semantic::{
     info(
         title = "PALLAVI Core API",
         version = "0.1.0",
-        description = "PALLAVI Personal AI Agent infrastructure API — Milestones 01–05.3 Temporal Lifecycle, Review/Consolidation & Context Assembly",
+        description = "PALLAVI Personal AI Agent infrastructure API — Milestones 01–06 Security Harness, Temporal Lifecycle, Review/Consolidation & Context Assembly",
         license(name = "MIT OR Apache-2.0")
     ),
     tags(
         (name = "health", description = "Liveness and dependency readiness probes"),
         (name = "memories", description = "Authoritative memory creation, ingestion, versioning, history, retrieval, and deletion"),
         (name = "reviews", description = "Persistent duplicate/conflict review workflows, audit history, and controlled archival"),
+        (name = "security", description = "Identity principals, API tokens, capabilities, human approvals, and append-only audit logs"),
         (name = "ingestion", description = "AI extraction engine availability"),
         (name = "indexing", description = "Outbox indexing, reindexing, and embedding health")
     ),
@@ -79,6 +91,20 @@ use crate::routes::semantic::{
         delete_memory,
         ingestion_health,
         indexing_health,
+        get_caller_identity,
+        list_principals,
+        create_principal,
+        update_principal_capabilities,
+        list_principal_credentials,
+        create_credential,
+        rotate_credential,
+        revoke_credential,
+        list_approvals,
+        create_approval,
+        get_approval,
+        approve_request,
+        reject_request,
+        list_audit_events,
     ),
     components(
         schemas(
@@ -137,6 +163,19 @@ use crate::routes::semantic::{
             MemoryListHttpResponse,
             DeleteMemoryHttpResponse,
             IngestionHealthHttpResponse,
+            CallerIdentityHttpResponse,
+            PrincipalDto,
+            CredentialDto,
+            IssuedCredentialHttpResponse,
+            CreatePrincipalHttpRequest,
+            UpdatePrincipalCapabilitiesHttpRequest,
+            CreateCredentialHttpRequest,
+            RotateCredentialHttpRequest,
+            RevokeCredentialHttpRequest,
+            CreateApprovalHttpRequest,
+            DecideApprovalHttpRequest,
+            ApprovalRequestDto,
+            SecurityAuditEventDto,
             ErrorResponse,
             ErrorDetail
         )

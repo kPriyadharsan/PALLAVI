@@ -2,16 +2,17 @@ use std::str::FromStr;
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use chrono::{DateTime, Utc};
 use pallavi_application::{
     AnalyzeMemoryInput, AssembleContextInput, ReindexMode, SearchMemoriesInput, TokenCountMethod,
 };
-use pallavi_domain::{MemoryType, ReviewActor};
+use pallavi_domain::{MemoryType, PolicyAction, ReviewActor};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::auth::{enforce_policy, resolve_caller_if_enabled, resolve_review_actor};
 use crate::error::{ApiError, ErrorResponse};
 use crate::routes::memories::MemoryDto;
 use crate::routes::reviews::MemoryReviewDto;
@@ -361,9 +362,20 @@ fn require_semantic_services(state: &AppState) -> Result<&SemanticServices, ApiE
 )]
 pub async fn search_memories(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<SearchMemoriesHttpRequest>,
 ) -> Result<(StatusCode, Json<SearchMemoriesHttpResponse>), ApiError> {
     let services = require_semantic_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::MemorySearch,
+        None,
+        "memory_search",
+        None,
+    )
+    .await?;
 
     let memory_type = match body.memory_type {
         Some(raw) if !raw.trim().is_empty() => Some(MemoryType::from_str(&raw).map_err(|err| {
@@ -435,9 +447,20 @@ pub async fn search_memories(
 )]
 pub async fn assemble_context(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<AssembleContextHttpRequest>,
 ) -> Result<(StatusCode, Json<AssembleContextHttpResponse>), ApiError> {
     let services = require_semantic_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::ContextAssemble,
+        None,
+        "context",
+        None,
+    )
+    .await?;
 
     let memory_type = match body.memory_type {
         Some(raw) if !raw.trim().is_empty() => Some(MemoryType::from_str(&raw).map_err(|err| {
@@ -461,6 +484,12 @@ pub async fn assemble_context(
         })
         .await?;
 
+    Ok((StatusCode::OK, Json(build_context_response(result))))
+}
+
+fn build_context_response(
+    result: pallavi_application::AssembleContextResult,
+) -> AssembleContextHttpResponse {
     let selected_memory_ids: Vec<String> = result
         .selected_memories
         .iter()
@@ -509,32 +538,29 @@ pub async fn assemble_context(
         TokenCountMethod::Estimated => "estimated",
     };
 
-    Ok((
-        StatusCode::OK,
-        Json(AssembleContextHttpResponse {
-            query: result.query,
-            assembled_context: result.assembled_context,
-            selected_memories,
-            selected_memory_ids,
-            excluded_candidates,
-            overlap_suggestions,
-            token_count: result.token_count,
-            token_count_method: token_count_method.to_owned(),
-            tokenizer_name: result.tokenizer_name,
-            configured_token_budget: result.configured_token_budget,
-            reserved_system_tokens: result.reserved_system_tokens,
-            reserved_query_tokens: result.reserved_query_tokens,
-            available_memory_budget: result.available_memory_budget,
-            remaining_token_budget: result.remaining_token_budget,
-            retrieval_method: result.retrieval_method,
-            ranking_source: result.ranking_source,
-            fallback_reason: result.fallback_reason,
-            rerank_model: result.rerank_model,
-            rerank_model_revision: result.rerank_model_revision,
-            scoring_formula: result.scoring_formula,
-            latency_ms: result.latency_ms,
-        }),
-    ))
+    AssembleContextHttpResponse {
+        query: result.query,
+        assembled_context: result.assembled_context,
+        selected_memories,
+        selected_memory_ids,
+        excluded_candidates,
+        overlap_suggestions,
+        token_count: result.token_count,
+        token_count_method: token_count_method.to_owned(),
+        tokenizer_name: result.tokenizer_name,
+        configured_token_budget: result.configured_token_budget,
+        reserved_system_tokens: result.reserved_system_tokens,
+        reserved_query_tokens: result.reserved_query_tokens,
+        available_memory_budget: result.available_memory_budget,
+        remaining_token_budget: result.remaining_token_budget,
+        retrieval_method: result.retrieval_method,
+        ranking_source: result.ranking_source,
+        fallback_reason: result.fallback_reason,
+        rerank_model: result.rerank_model,
+        rerank_model_revision: result.rerank_model_revision,
+        scoring_formula: result.scoring_formula,
+        latency_ms: result.latency_ms,
+    }
 }
 
 /// Non-destructive duplicate, overlap, and potential-conflict analysis for a stored memory.
@@ -553,12 +579,34 @@ pub async fn assemble_context(
 )]
 pub async fn analyze_memory(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<AnalyzeMemoryHttpRequest>,
 ) -> Result<(StatusCode, Json<AnalyzeMemoryHttpResponse>), ApiError> {
     let services = require_semantic_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let mid_str = body.memory_id.to_string();
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::MemoryAnalyze,
+        None,
+        "memory",
+        Some(&mid_str),
+    )
+    .await?;
     let persist_reviews = body.persist_reviews.unwrap_or(false);
     let actor = if persist_reviews {
-        Some(ReviewActor::local_dev_reviewer(
+        let _ = enforce_policy(
+            &state,
+            caller.as_ref(),
+            PolicyAction::ReviewRescan,
+            None,
+            "review",
+            Some(&mid_str),
+        )
+        .await?;
+        Some(resolve_review_actor(
+            caller.as_ref(),
             body.reviewer_label.as_deref(),
         )?)
     } else {
@@ -712,9 +760,20 @@ fn map_pair_analyses(
 )]
 pub async fn reindex_memories(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<ReindexMemoriesHttpRequest>,
 ) -> Result<(StatusCode, Json<ReindexMemoriesHttpResponse>), ApiError> {
     let services = require_semantic_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::IndexingReindex,
+        None,
+        "indexing",
+        None,
+    )
+    .await?;
 
     let mode = match body
         .mode
@@ -768,8 +827,19 @@ pub async fn reindex_memories(
 )]
 pub async fn indexing_health(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Result<(StatusCode, Json<IndexingHealthHttpResponse>), ApiError> {
     let services = require_semantic_services(&state)?;
+    let caller = resolve_caller_if_enabled(&state, &headers).await?;
+    let _ = enforce_policy(
+        &state,
+        caller.as_ref(),
+        PolicyAction::IndexingRead,
+        None,
+        "indexing",
+        None,
+    )
+    .await?;
     let report = services.indexing_health.execute().await;
 
     Ok((

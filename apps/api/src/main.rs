@@ -7,17 +7,20 @@ use pallavi_application::{
     EnsureVectorCollectionUseCase, GetIndexingHealthUseCase, GetIngestionHealthUseCase,
     GetMemoryHistoryUseCase, GetMemoryUseCase, IngestMemoryUseCase, ListMemoriesUseCase,
     ProcessOutboxBatchUseCase, ReindexMemoriesUseCase, RescanReviewsUseCase,
-    ReviewManagementUseCase, SearchMemoriesUseCase, build_token_counter,
+    ReviewManagementUseCase, SearchMemoriesUseCase, SecurityGovernanceUseCase, build_token_counter,
 };
 use pallavi_infrastructure::{
     AppConfig, HttpAiWorkerClient, PgHealthProbe, PgIdempotencyStore, PgMemoryRepository,
-    PgMemoryReviewStore, PgOutboxRepository, PgTransactionalMemoryStore, QdrantHealthProbe,
-    QdrantVectorStore, connect_pool, connect_pool_lazy, init_tracing, run_migrations,
+    PgMemoryReviewStore, PgOutboxRepository, PgSecurityStore, PgTransactionalMemoryStore,
+    QdrantHealthProbe, QdrantVectorStore, connect_pool, connect_pool_lazy, init_tracing,
+    run_migrations,
 };
 use tokio::net::TcpListener;
 
 use pallavi_api::build_router;
-use pallavi_api::state::{AppState, MemoryServices, ReviewServices, SemanticServices};
+use pallavi_api::state::{
+    AppState, MemoryServices, ReviewServices, SecurityServices, SemanticServices,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -220,6 +223,8 @@ fn build_app_state(
         idempotency: Some(idempotency_store),
     };
 
+    let security_services = build_security_services(config, pg_pool.clone());
+
     let probes: Vec<Arc<dyn DependencyProbe>> = vec![
         Arc::new(PgHealthProbe::new(pg_pool, config.database.connect_timeout)),
         Arc::new(QdrantHealthProbe::new(qdrant_store.as_ref().clone())),
@@ -228,6 +233,24 @@ fn build_app_state(
     AppState::with_memory_services(readiness_use_case, memory_services)
         .with_semantic_services(semantic_services)
         .with_review_services(review_services)
+        .with_security_services(security_services)
+}
+
+fn build_security_services(
+    config: &AppConfig,
+    pg_pool: pallavi_infrastructure::PgPool,
+) -> SecurityServices {
+    let security_store = Arc::new(PgSecurityStore::new(pg_pool));
+    SecurityServices {
+        use_case: Arc::new(SecurityGovernanceUseCase::new(
+            security_store.clone(),
+            Some(security_store.clone()),
+            config.auth.token_ttl,
+            config.auth.approval_ttl,
+        )),
+        repo: security_store,
+        auth_enabled: config.auth.enabled,
+    }
 }
 
 fn build_context_policy(ctx: &pallavi_infrastructure::ContextConfig) -> ContextAssemblyPolicy {

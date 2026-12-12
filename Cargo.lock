@@ -1298,13 +1298,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "pallavi-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "pallavi-application",
+ "pallavi-domain",
+ "pallavi-infrastructure",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pallavi-domain"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "getrandom 0.4.4",
+ "hex",
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "thiserror",
  "uuid",
 ]

@@ -186,6 +186,34 @@ pub struct RerankConfig {
     pub candidate_limit: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootstrapMode {
+    CliOnly,
+    Disabled,
+}
+
+impl BootstrapMode {
+    fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cli_only" | "cli" => Ok(Self::CliOnly),
+            "disabled" | "off" => Ok(Self::Disabled),
+            other => Err(ConfigError::InvalidValue {
+                key: "PALLAVI_BOOTSTRAP_MODE",
+                reason: format!("expected 'cli_only' or 'disabled', got '{other}'"),
+            }),
+        }
+    }
+}
+
+/// Public API authentication, token expiration, and human approval policy settings.
+#[derive(Debug, Clone)]
+pub struct AuthConfig {
+    pub enabled: bool,
+    pub token_ttl: Option<Duration>,
+    pub approval_ttl: Duration,
+    pub bootstrap_mode: BootstrapMode,
+}
+
 #[derive(Debug, Clone)]
 pub struct ContextConfig {
     pub default_max_memories: u32,
@@ -214,6 +242,7 @@ pub struct AppConfig {
     pub indexing: IndexingConfig,
     pub rerank: RerankConfig,
     pub context: ContextConfig,
+    pub auth: AuthConfig,
 }
 
 impl AppConfig {
@@ -315,6 +344,7 @@ impl AppConfig {
         let indexing = parse_indexing_config(&lookup)?;
         let rerank = parse_rerank_config(&lookup)?;
         let context = parse_context_config(&lookup)?;
+        let auth = parse_auth_config(&lookup, environment, &server.host)?;
 
         if matches!(environment, Environment::Staging | Environment::Production)
             && ai_worker.internal_token.is_none()
@@ -334,6 +364,7 @@ impl AppConfig {
             indexing,
             rerank,
             context,
+            auth,
         })
     }
 }
@@ -957,6 +988,63 @@ where
     })
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn parse_auth_config<F>(
+    lookup: &F,
+    environment: Environment,
+    bind_host: &str,
+) -> Result<AuthConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let enabled = parse_bool_or_default(lookup, "PALLAVI_AUTH_ENABLED", true)?;
+    if !enabled
+        && (matches!(environment, Environment::Staging | Environment::Production)
+            || !is_loopback_host(bind_host))
+    {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_AUTH_ENABLED",
+            reason:
+                "authentication cannot be disabled outside local development on a loopback address"
+                    .to_owned(),
+        });
+    }
+
+    let token_ttl = match optional_non_empty(lookup, "PALLAVI_AUTH_TOKEN_TTL") {
+        None => None,
+        Some(raw) if raw == "0" || raw.eq_ignore_ascii_case("never") => None,
+        Some(raw) => Some(Duration::from_secs(parse_positive_u64_value(
+            &raw,
+            "PALLAVI_AUTH_TOKEN_TTL",
+        )?)),
+    };
+
+    let approval_ttl_secs = parse_positive_u64_or_default(lookup, "PALLAVI_APPROVAL_TTL", 900)?;
+    let bootstrap_mode = match optional_non_empty(lookup, "PALLAVI_BOOTSTRAP_MODE") {
+        Some(raw) => BootstrapMode::parse(&raw)?,
+        None => match environment {
+            Environment::Development => BootstrapMode::CliOnly,
+            Environment::Staging | Environment::Production => BootstrapMode::Disabled,
+        },
+    };
+
+    Ok(AuthConfig {
+        enabled,
+        token_ttl,
+        approval_ttl: Duration::from_secs(approval_ttl_secs),
+        bootstrap_mode,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1106,5 +1194,56 @@ mod tests {
         let debug_repr = format!("{valid:?}");
         assert!(!debug_repr.contains("super_secret_pw"));
         assert!(debug_repr.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn fails_closed_when_auth_disabled_in_production_or_non_loopback() {
+        let prod_err = AppConfig::from_lookup(map_lookup(&[
+            ("PALLAVI_ENV", "production"),
+            ("PALLAVI_AUTH_ENABLED", "false"),
+            ("AI_WORKER_INTERNAL_TOKEN", "prod-shared-secret-token-value"),
+            (
+                "DATABASE_URL",
+                "postgres://pallavi:pw@127.0.0.1:5432/pallavi_memory",
+            ),
+        ]))
+        .unwrap_err();
+        assert!(matches!(
+            prod_err,
+            ConfigError::InvalidValue {
+                key: "PALLAVI_AUTH_ENABLED",
+                ..
+            }
+        ));
+
+        let non_loopback_err = AppConfig::from_lookup(map_lookup(&[
+            ("PALLAVI_ENV", "development"),
+            ("API_HOST", "0.0.0.0"),
+            ("PALLAVI_AUTH_ENABLED", "false"),
+            (
+                "DATABASE_URL",
+                "postgres://pallavi:pw@127.0.0.1:5432/pallavi_memory",
+            ),
+        ]))
+        .unwrap_err();
+        assert!(matches!(
+            non_loopback_err,
+            ConfigError::InvalidValue {
+                key: "PALLAVI_AUTH_ENABLED",
+                ..
+            }
+        ));
+
+        let dev_loopback = AppConfig::from_lookup(map_lookup(&[
+            ("PALLAVI_ENV", "development"),
+            ("API_HOST", "127.0.0.1"),
+            ("PALLAVI_AUTH_ENABLED", "false"),
+            (
+                "DATABASE_URL",
+                "postgres://pallavi:pw@127.0.0.1:5432/pallavi_memory",
+            ),
+        ]))
+        .unwrap();
+        assert!(!dev_loopback.auth.enabled);
     }
 }

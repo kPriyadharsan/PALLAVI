@@ -351,9 +351,37 @@ Invoke-RestMethod `
 Invoke-RestMethod `
     -Method Post `
     -Uri "http://127.0.0.1:8080/api/v1/memories/duplicates/<relationship-uuid>/archive" `
+    -Headers @{ Authorization = "Bearer <token>"; "X-Approval-Id" = "<approval-uuid>" } `
     -ContentType "application/json" `
     -Body (@{ reason = "Redundant after canonical review" } | ConvertTo-Json)
 ```
+
+---
+
+## Security Harness, Authentication & Approvals (Milestone 06)
+
+`PALLAVI` enables opaque bearer-token authentication, default-deny capability policies (`PolicyEngine`), transactional single-use human approvals (`X-Approval-Id`), and append-only audit logging (`security_audit_events`) by default (`PALLAVI_AUTH_ENABLED=true`):
+
+```powershell
+# 1. One-time idempotent Owner bootstrap (shows plaintext API token once; never written to .env)
+.\scripts\bootstrap-owner.ps1
+
+# 2. Inspect auth configuration & bootstrap state (secrets are never printed)
+.\scripts\check-auth-health.ps1
+
+# 3. Verify bearer authentication
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:8080/api/v1/security/me" `
+    -Headers @{ Authorization = "Bearer <owner-token>" }
+
+# 4. Provision a restricted least-privilege agent identity & token
+.\scripts\create-agent-credential.ps1 -AgentKey "agent-planner"
+
+# 5. List principals or revoke a credential
+.\scripts\list-principals.ps1
+.\scripts\revoke-credential.ps1 -CredentialId "<credential-uuid>" -Reason "rotate after session"
+```
+
+See [`docs/security_architecture.md`](docs/security_architecture.md) and [`docs/approvals_and_policies.md`](docs/approvals_and_policies.md) for capability scopes, anti-TOCTOU approval workflows, and fail-closed production rules.
 
 ---
 
@@ -405,6 +433,9 @@ cargo test -p pallavi-infrastructure --test duplicate_conflict_detection real_bg
 
 # 9. Live M05.3 persistent review, audit log, duplicate relationship & controlled archival suite (isolated DB + ephemeral pallavi_it_m053_* collection)
 cargo test -p pallavi-infrastructure --test review_consolidation -- --ignored
+
+# 10. Live M06 security harness, bootstrap, credential rotation/revocation, anti-TOCTOU approval & immutable audit trigger suite (isolated DB)
+cargo test -p pallavi-infrastructure --test security_harness -- --ignored
 ```
 
 To run all unit + isolated integration checks together:
