@@ -1,4 +1,4 @@
-# PALLAVI System Architecture (Milestones 01–05.1)
+# PALLAVI System Architecture (Milestones 01–07.1)
 
 ## Vision & Principles
 
@@ -153,3 +153,12 @@ PostgreSQL TX: memory + outbox_events (memory.created)
 - **One-Time CLI Bootstrap**: `pallavi-cli bootstrap-owner` creates the initial `owner` principal idempotently via `idx_principals_single_bootstrap_owner` without exposing any public unauthenticated registration endpoint.
 - **Default-Deny Capability Policies (`PolicyEngine`)**: Enforces fine-grained scopes and principal-type boundaries (`Allow` / `Deny` / `RequireApproval`) at both Axum handlers and application/persistence boundaries, failing closed (`PALLAVI_AUTH_ENABLED=true`) outside local loopback development.
 - **Transactional Human Approvals & Immutable Auditing**: Protected destructive/agent actions require `X-Approval-Id` backed by `approval_requests` bound to requester, action, resource IDs, canonical payload SHA-256, and live memory fingerprints (anti-TOCTOU single-use consumption inside the same PostgreSQL transaction), logged to append-only `security_audit_events` protected by database triggers. See [`docs/security_architecture.md`](security_architecture.md) and [`docs/approvals_and_policies.md`](approvals_and_policies.md).
+
+---
+
+## Milestone 07.1: Durable Agent Harness & Runtime Foundation
+
+- **Integrated Rust Core Runtime**: Executes inside `pallavi-api` (`AgentSessionManager`, `AgentContextCompiler`, `AgentRuntimeSupervisor`), backed authoritatively by PostgreSQL (`agent_definitions`, `agent_sessions`, `agent_runs`, `agent_messages`, `agent_run_events`, `agent_run_checkpoints`). Python remains strictly an ML inference worker for `BAAI/bge-m3` and `BAAI/bge-reranker-v2-m3`.
+- **Session Isolation & Sequential Runs**: Every session belongs to one `principal_id`; M06 capability policies (`agent:session:*`, `agent:run:*`) and ownership verification gate every session/run route. At most one `queued`/`running` run may execute per session via transactional `FOR UPDATE` locking plus partial unique index `idx_agent_runs_single_active_per_session`, while `PALLAVI_AGENT_MAX_CONCURRENT_RUNS=1` bounds host CPU/RAM concurrency.
+- **Single-Turn Hosted Gemini Integration**: Calls native Gemini REST/SSE (`:streamGenerateContent?alt=sse`, `x-goog-api-key` header, configurable default `gemini-3.8-flash`) with untrusted memory boundary delimiting (`<retrieved_memories_untrusted>`), internal `thought` filtering, and defensive rejection (`run.unsupported_output`) of unimplemented tool/code parts.
+- **Durable Streaming & Recovery**: `GET /api/v1/agent/runs/{run_id}/events` pairs `broadcast::Receiver` subscription before database replay with `Last-Event-ID` cursor resumption, coalesced PostgreSQL `message.delta` persistence, disconnect-safe background completion, explicit `/cancel`, startup stale-heartbeat interruption, and `/resume` guarded by `idx_agent_messages_unique_assistant_per_run`. See [`docs/agent_harness.md`](agent_harness.md), [`docs/agent_runtime.md`](agent_runtime.md), [`docs/agent_sessions_and_runs.md`](agent_sessions_and_runs.md), [`docs/gemini_provider.md`](gemini_provider.md), and [`docs/agent_streaming.md`](agent_streaming.md).

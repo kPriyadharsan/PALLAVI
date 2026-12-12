@@ -3,6 +3,7 @@
 //! Contains pure business entities, value objects, invariants, and domain errors.
 //! This crate intentionally has zero database, HTTP, or transport dependencies.
 
+pub mod agent;
 pub mod analysis;
 pub mod candidate;
 pub mod document;
@@ -14,6 +15,13 @@ pub mod security;
 pub mod source;
 pub mod validation;
 
+pub use agent::{
+    AgentDefinition, AgentDefinitionId, AgentMessage, AgentMessageId, AgentMessageRole, AgentRun,
+    AgentRunCheckpoint, AgentRunCheckpointId, AgentRunEvent, AgentRunEventId, AgentRunEventType,
+    AgentRunId, AgentRunStatus, AgentSession, AgentSessionId, AgentSessionStatus, AgentStatus,
+    DEFAULT_AGENT_DISPLAY_NAME, DEFAULT_AGENT_KEY, ExecutionPhase, validate_agent_input_text,
+    validate_session_title,
+};
 pub use analysis::{
     AnalysisClassificationSummary, AnalysisConfidence, AnalysisEvidence, EvidenceKind,
     MemoryComparisonClassification, MemoryPairAnalysis, PairRetrievalSignals,

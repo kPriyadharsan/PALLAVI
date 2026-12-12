@@ -18,7 +18,7 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::middleware::apply_http_middleware;
 use crate::openapi::ApiDoc;
-use crate::routes::{health, memories, reviews, security, semantic};
+use crate::routes::{agent, health, memories, reviews, security, semantic};
 use crate::state::AppState;
 
 /// Builds the full versioned Axum router including middleware and OpenAPI/Swagger UI.
@@ -81,6 +81,21 @@ pub fn build_router(
         )
         .route("/memories/{id}/history", get(memories::get_memory_history))
         .route("/memories/{id}/archive", post(memories::archive_memory))
+        .merge(security_router())
+        .merge(agent_router())
+        .layer(DefaultBodyLimit::max(max_body_bytes));
+
+    let router = Router::new()
+        .nest("/api/v1", api_v1)
+        .merge(SwaggerUi::new("/swagger-ui").url("/api/v1/openapi.json", ApiDoc::openapi()))
+        .fallback(error::not_found_handler)
+        .with_state(state);
+
+    apply_http_middleware(router, cors_config, request_timeout)
+}
+
+fn security_router() -> Router<AppState> {
+    Router::new()
         .route("/security/me", get(security::get_caller_identity))
         .route(
             "/security/principals",
@@ -117,13 +132,32 @@ pub fn build_router(
             post(security::reject_request),
         )
         .route("/security/audit", get(security::list_audit_events))
-        .layer(DefaultBodyLimit::max(max_body_bytes));
+}
 
-    let router = Router::new()
-        .nest("/api/v1", api_v1)
-        .merge(SwaggerUi::new("/swagger-ui").url("/api/v1/openapi.json", ApiDoc::openapi()))
-        .fallback(error::not_found_handler)
-        .with_state(state);
-
-    apply_http_middleware(router, cors_config, request_timeout)
+fn agent_router() -> Router<AppState> {
+    Router::new()
+        .route("/agent/health", get(agent::agent_health))
+        .route(
+            "/agent/sessions",
+            post(agent::create_agent_session).get(agent::list_agent_sessions),
+        )
+        .route(
+            "/agent/sessions/{session_id}",
+            get(agent::get_agent_session),
+        )
+        .route(
+            "/agent/sessions/{session_id}/messages",
+            get(agent::list_agent_session_messages),
+        )
+        .route(
+            "/agent/sessions/{session_id}/runs",
+            post(agent::start_agent_run),
+        )
+        .route("/agent/runs/{run_id}", get(agent::get_agent_run))
+        .route(
+            "/agent/runs/{run_id}/events",
+            get(agent::stream_agent_run_events),
+        )
+        .route("/agent/runs/{run_id}/cancel", post(agent::cancel_agent_run))
+        .route("/agent/runs/{run_id}/resume", post(agent::resume_agent_run))
 }

@@ -1268,6 +1268,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
+ "futures-core",
  "pallavi-application",
  "pallavi-domain",
  "pallavi-infrastructure",
@@ -1289,11 +1290,13 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "futures-core",
  "pallavi-domain",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 
@@ -1331,8 +1334,10 @@ name = "pallavi-infrastructure"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "chrono",
  "dotenvy",
+ "futures-core",
  "pallavi-application",
  "pallavi-domain",
  "qdrant-client",

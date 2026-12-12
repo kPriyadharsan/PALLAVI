@@ -3,9 +3,11 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use pallavi_application::{VectorCollectionSpec, VectorDistanceMetric};
-use pallavi_domain::validate_collection_name;
+use pallavi_application::{AgentRuntimeSettings, VectorCollectionSpec, VectorDistanceMetric};
+use pallavi_domain::{DEFAULT_AGENT_KEY, validate_collection_name};
 use thiserror::Error;
+
+use crate::llm::GeminiModelConfig;
 
 /// Secret wrapper that redacts sensitive credentials in logs and `Debug` output.
 #[derive(Clone, PartialEq, Eq)]
@@ -228,6 +230,76 @@ pub struct ContextConfig {
     pub weight_confidence: f64,
 }
 
+/// Hosted/external LLM provider configuration (secrets redacted cleanly).
+#[derive(Debug, Clone)]
+pub struct LlmConfig {
+    pub provider: String,
+    pub gemini_api_key: Option<RedactedString>,
+    pub gemini_model: String,
+    pub gemini_base_url: String,
+    pub gemini_timeout: Duration,
+    pub gemini_temperature: Option<f32>,
+    pub gemini_max_output_tokens: Option<u32>,
+}
+
+impl LlmConfig {
+    /// Converts this validated config section into a [`GeminiModelConfig`].
+    #[must_use]
+    pub fn to_gemini_config(&self) -> GeminiModelConfig {
+        GeminiModelConfig {
+            base_url: self.gemini_base_url.clone(),
+            api_key: self.gemini_api_key.clone(),
+            model: self.gemini_model.clone(),
+            timeout: self.gemini_timeout,
+            temperature: self.gemini_temperature,
+            max_output_tokens: self.gemini_max_output_tokens,
+        }
+    }
+}
+
+/// Durable Agent Runtime orchestration, limits, recovery, and streaming configuration.
+#[derive(Debug, Clone)]
+pub struct AgentRuntimeConfig {
+    pub enabled: bool,
+    pub default_agent_key: String,
+    pub max_concurrent_runs: usize,
+    pub max_active_runs_per_session: u32,
+    pub max_input_chars: usize,
+    pub history_limit: u32,
+    pub run_timeout: Duration,
+    pub heartbeat_interval: Duration,
+    pub recovery_stale_after: Duration,
+    pub sse_heartbeat_interval: Duration,
+    pub delta_flush_interval: Duration,
+    pub require_memory_context: bool,
+    pub live_gemini_test_enabled: bool,
+}
+
+impl AgentRuntimeConfig {
+    /// Projects infrastructure settings into application-layer [`AgentRuntimeSettings`].
+    #[must_use]
+    pub fn to_runtime_settings(&self, llm: &LlmConfig) -> AgentRuntimeSettings {
+        AgentRuntimeSettings {
+            enabled: self.enabled,
+            default_agent_key: self.default_agent_key.clone(),
+            provider_name: llm.provider.clone(),
+            default_model: llm.gemini_model.clone(),
+            temperature: llm.gemini_temperature,
+            max_output_tokens: llm.gemini_max_output_tokens,
+            request_timeout: llm.gemini_timeout,
+            run_timeout: self.run_timeout,
+            max_concurrent_runs: self.max_concurrent_runs,
+            max_input_chars: self.max_input_chars,
+            history_limit: self.history_limit,
+            heartbeat_interval: self.heartbeat_interval,
+            recovery_stale_after: self.recovery_stale_after,
+            delta_flush_interval: self.delta_flush_interval,
+            require_memory_context: self.require_memory_context,
+            ..AgentRuntimeSettings::default()
+        }
+    }
+}
+
 /// Validated runtime configuration loaded from `.env` and process environment variables.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -243,6 +315,8 @@ pub struct AppConfig {
     pub rerank: RerankConfig,
     pub context: ContextConfig,
     pub auth: AuthConfig,
+    pub llm: LlmConfig,
+    pub agent_runtime: AgentRuntimeConfig,
 }
 
 impl AppConfig {
@@ -250,6 +324,22 @@ impl AppConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
         load_dotenv_checked()?;
         Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    /// Loads only LLM + live-smoke-test flags without requiring dev `DATABASE_URL`.
+    pub fn llm_from_env() -> Result<(LlmConfig, bool), ConfigError> {
+        load_dotenv_checked()?;
+        Self::llm_from_lookup(|key| env::var(key).ok())
+    }
+
+    /// Loads only LLM + live-smoke-test flags from a custom lookup closure.
+    pub fn llm_from_lookup<F>(lookup: F) -> Result<(LlmConfig, bool), ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let llm = parse_llm_config(&lookup)?;
+        let live_test = parse_bool_or_default(&lookup, "PALLAVI_AGENT_LIVE_GEMINI_TEST", false)?;
+        Ok((llm, live_test))
     }
 
     /// Loads dedicated integration-test database configuration from `.env` and process environment.
@@ -345,6 +435,8 @@ impl AppConfig {
         let rerank = parse_rerank_config(&lookup)?;
         let context = parse_context_config(&lookup)?;
         let auth = parse_auth_config(&lookup, environment, &server.host)?;
+        let llm = parse_llm_config(&lookup)?;
+        let agent_runtime = parse_agent_runtime_config(&lookup)?;
 
         if matches!(environment, Environment::Staging | Environment::Production)
             && ai_worker.internal_token.is_none()
@@ -365,6 +457,8 @@ impl AppConfig {
             rerank,
             context,
             auth,
+            llm,
+            agent_runtime,
         })
     }
 }
@@ -1045,6 +1139,164 @@ where
     })
 }
 
+fn parse_llm_config<F>(lookup: &F) -> Result<LlmConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let provider = non_empty_or_default(lookup, "PALLAVI_LLM_PROVIDER", "gemini")
+        .trim()
+        .to_ascii_lowercase();
+    if provider != "gemini" {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_LLM_PROVIDER",
+            reason: format!("unsupported provider '{provider}'; M07.1 supports 'gemini'"),
+        });
+    }
+
+    let gemini_api_key =
+        optional_non_empty(lookup, "PALLAVI_GEMINI_API_KEY").map(RedactedString::new);
+    let raw_model = non_empty_or_default(lookup, "PALLAVI_GEMINI_MODEL", "gemini-3.8-flash");
+    let gemini_model = raw_model
+        .trim()
+        .strip_prefix("models/")
+        .unwrap_or(raw_model.trim())
+        .to_owned();
+    if gemini_model.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_GEMINI_MODEL",
+            reason: "must be non-empty".to_owned(),
+        });
+    }
+
+    let raw_base = non_empty_or_default(
+        lookup,
+        "PALLAVI_GEMINI_BASE_URL",
+        "https://generativelanguage.googleapis.com",
+    );
+    let gemini_base_url = raw_base.trim().trim_end_matches('/').to_owned();
+    if !(gemini_base_url.starts_with("https://") || gemini_base_url.starts_with("http://")) {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_GEMINI_BASE_URL",
+            reason: "must start with 'https://' or 'http://'".to_owned(),
+        });
+    }
+
+    let timeout_secs = parse_positive_u64_or_default(lookup, "PALLAVI_GEMINI_TIMEOUT_SECS", 180)?;
+    let temp = parse_f64_or_default(lookup, "PALLAVI_GEMINI_TEMPERATURE", 0.2)?;
+    if !(0.0..=2.0).contains(&temp) {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_GEMINI_TEMPERATURE",
+            reason: "must be between 0.0 and 2.0".to_owned(),
+        });
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let gemini_temperature = Some(temp as f32);
+
+    let max_output_tokens = parse_u32_or_default(lookup, "PALLAVI_GEMINI_MAX_OUTPUT_TOKENS", 4096)?;
+    if max_output_tokens == 0 || max_output_tokens > 65_536 {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_GEMINI_MAX_OUTPUT_TOKENS",
+            reason: "must be between 1 and 65536".to_owned(),
+        });
+    }
+
+    Ok(LlmConfig {
+        provider,
+        gemini_api_key,
+        gemini_model,
+        gemini_base_url,
+        gemini_timeout: Duration::from_secs(timeout_secs),
+        gemini_temperature,
+        gemini_max_output_tokens: Some(max_output_tokens),
+    })
+}
+
+fn parse_agent_runtime_config<F>(lookup: &F) -> Result<AgentRuntimeConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let enabled = parse_bool_or_default(lookup, "PALLAVI_AGENT_RUNTIME_ENABLED", true)?;
+    let conc_u32 = parse_u32_or_default(lookup, "PALLAVI_AGENT_MAX_CONCURRENT_RUNS", 1)?;
+    if conc_u32 == 0 || conc_u32 > 32 {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_AGENT_MAX_CONCURRENT_RUNS",
+            reason: "must be between 1 and 32".to_owned(),
+        });
+    }
+    let max_concurrent_runs = usize::try_from(conc_u32).unwrap_or(1);
+
+    let max_active_runs_per_session =
+        parse_u32_or_default(lookup, "PALLAVI_AGENT_MAX_ACTIVE_RUNS_PER_SESSION", 1)?;
+    if max_active_runs_per_session != 1 {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_AGENT_MAX_ACTIVE_RUNS_PER_SESSION",
+            reason: "M07.1 mandates sequential execution with max_active_runs_per_session = 1"
+                .to_owned(),
+        });
+    }
+
+    let max_input_chars_u32 =
+        parse_u32_or_default(lookup, "PALLAVI_AGENT_MAX_INPUT_CHARS", 20_000)?;
+    if max_input_chars_u32 == 0 || max_input_chars_u32 > 200_000 {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_AGENT_MAX_INPUT_CHARS",
+            reason: "must be between 1 and 200000".to_owned(),
+        });
+    }
+    let max_input_chars = usize::try_from(max_input_chars_u32).unwrap_or(20_000);
+
+    let history_limit = parse_u32_or_default(lookup, "PALLAVI_AGENT_HISTORY_LIMIT", 30)?;
+    if history_limit == 0 || history_limit > 200 {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_AGENT_HISTORY_LIMIT",
+            reason: "must be between 1 and 200".to_owned(),
+        });
+    }
+
+    let run_timeout_secs =
+        parse_positive_u64_or_default(lookup, "PALLAVI_AGENT_RUN_TIMEOUT_SECS", 300)?;
+    let heartbeat_secs = parse_positive_u64_or_default(lookup, "PALLAVI_AGENT_HEARTBEAT_SECS", 10)?;
+    let stale_after_secs =
+        parse_positive_u64_or_default(lookup, "PALLAVI_AGENT_RECOVERY_STALE_AFTER_SECS", 45)?;
+    if stale_after_secs < heartbeat_secs {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_AGENT_RECOVERY_STALE_AFTER_SECS",
+            reason: "must be greater than or equal to PALLAVI_AGENT_HEARTBEAT_SECS".to_owned(),
+        });
+    }
+    let sse_heartbeat_secs =
+        parse_positive_u64_or_default(lookup, "PALLAVI_AGENT_SSE_HEARTBEAT_SECS", 15)?;
+    let delta_flush_ms =
+        parse_positive_u64_or_default(lookup, "PALLAVI_AGENT_DELTA_FLUSH_MS", 100)?;
+    if !(10..=5000).contains(&delta_flush_ms) {
+        return Err(ConfigError::InvalidValue {
+            key: "PALLAVI_AGENT_DELTA_FLUSH_MS",
+            reason: "must be between 10 and 5000 milliseconds".to_owned(),
+        });
+    }
+
+    let require_memory_context =
+        parse_bool_or_default(lookup, "PALLAVI_AGENT_REQUIRE_MEMORY_CONTEXT", false)?;
+    let live_gemini_test_enabled =
+        parse_bool_or_default(lookup, "PALLAVI_AGENT_LIVE_GEMINI_TEST", false)?;
+
+    Ok(AgentRuntimeConfig {
+        enabled,
+        default_agent_key: DEFAULT_AGENT_KEY.to_owned(),
+        max_concurrent_runs,
+        max_active_runs_per_session,
+        max_input_chars,
+        history_limit,
+        run_timeout: Duration::from_secs(run_timeout_secs),
+        heartbeat_interval: Duration::from_secs(heartbeat_secs),
+        recovery_stale_after: Duration::from_secs(stale_after_secs),
+        sse_heartbeat_interval: Duration::from_secs(sse_heartbeat_secs),
+        delta_flush_interval: Duration::from_millis(delta_flush_ms),
+        require_memory_context,
+        live_gemini_test_enabled,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1245,5 +1497,44 @@ mod tests {
         ]))
         .unwrap();
         assert!(!dev_loopback.auth.enabled);
+    }
+
+    #[test]
+    fn loads_agent_runtime_defaults_redacts_gemini_key_and_rejects_bad_limits() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            (
+                "DATABASE_URL",
+                "postgres://pallavi:pw@127.0.0.1:5432/pallavi_memory",
+            ),
+            ("PALLAVI_GEMINI_API_KEY", "AIzaSyVerySecretGeminiKeyValue"),
+            ("PALLAVI_GEMINI_MODEL", "models/gemini-3.8-flash"),
+        ]))
+        .unwrap();
+
+        assert!(cfg.agent_runtime.enabled);
+        assert_eq!(cfg.agent_runtime.max_concurrent_runs, 1);
+        assert_eq!(cfg.agent_runtime.max_active_runs_per_session, 1);
+        assert_eq!(cfg.llm.provider, "gemini");
+        assert_eq!(cfg.llm.gemini_model, "gemini-3.8-flash");
+
+        let debug_repr = format!("{cfg:?}");
+        assert!(!debug_repr.contains("AIzaSyVerySecretGeminiKeyValue"));
+        assert!(debug_repr.contains("[REDACTED]"));
+
+        let bad_active = AppConfig::from_lookup(map_lookup(&[
+            (
+                "DATABASE_URL",
+                "postgres://pallavi:pw@127.0.0.1:5432/pallavi_memory",
+            ),
+            ("PALLAVI_AGENT_MAX_ACTIVE_RUNS_PER_SESSION", "2"),
+        ]))
+        .unwrap_err();
+        assert!(matches!(
+            bad_active,
+            ConfigError::InvalidValue {
+                key: "PALLAVI_AGENT_MAX_ACTIVE_RUNS_PER_SESSION",
+                ..
+            }
+        ));
     }
 }

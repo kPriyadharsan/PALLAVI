@@ -12,6 +12,7 @@ use tower_http::trace::TraceLayer;
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const APPROVAL_ID_HEADER: &str = "x-approval-id";
 const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+const LAST_EVENT_ID_HEADER: &str = "last-event-id";
 
 /// Attaches restrictive CORS, request ID propagation, structured HTTP tracing, and request timeouts.
 pub fn apply_http_middleware(
@@ -32,6 +33,7 @@ pub fn apply_http_middleware(
     let x_request_id = HeaderName::from_static(REQUEST_ID_HEADER);
     let x_approval_id = HeaderName::from_static(APPROVAL_ID_HEADER);
     let idempotency_key = HeaderName::from_static(IDEMPOTENCY_KEY_HEADER);
+    let last_event_id = HeaderName::from_static(LAST_EVENT_ID_HEADER);
 
     let cors = CorsLayer::new()
         .allow_origin(allowed_origins)
@@ -50,6 +52,7 @@ pub fn apply_http_middleware(
             x_request_id.clone(),
             x_approval_id,
             idempotency_key,
+            last_event_id,
         ])
         .expose_headers([x_request_id.clone()]);
 

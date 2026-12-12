@@ -149,6 +149,12 @@ impl RoleTemplate {
                 Capability::ReviewDecide,
                 Capability::ContextAssemble,
                 Capability::IndexingRead,
+                Capability::AgentSessionCreate,
+                Capability::AgentSessionRead,
+                Capability::AgentRunCreate,
+                Capability::AgentRunRead,
+                Capability::AgentRunCancel,
+                Capability::AgentRunResume,
             ]
             .into_iter()
             .collect(),
@@ -297,6 +303,18 @@ pub enum Capability {
     AgentExecute,
     #[serde(rename = "agent:delegate")]
     AgentDelegate,
+    #[serde(rename = "agent:session:create")]
+    AgentSessionCreate,
+    #[serde(rename = "agent:session:read")]
+    AgentSessionRead,
+    #[serde(rename = "agent:run:create")]
+    AgentRunCreate,
+    #[serde(rename = "agent:run:read")]
+    AgentRunRead,
+    #[serde(rename = "agent:run:cancel")]
+    AgentRunCancel,
+    #[serde(rename = "agent:run:resume")]
+    AgentRunResume,
     #[serde(rename = "security:manage")]
     SecurityManage,
     #[serde(rename = "credentials:manage")]
@@ -323,6 +341,12 @@ impl Capability {
             Self::IndexingReindex,
             Self::AgentExecute,
             Self::AgentDelegate,
+            Self::AgentSessionCreate,
+            Self::AgentSessionRead,
+            Self::AgentRunCreate,
+            Self::AgentRunRead,
+            Self::AgentRunCancel,
+            Self::AgentRunResume,
             Self::SecurityManage,
             Self::CredentialsManage,
             Self::ApprovalsManage,
@@ -346,6 +370,12 @@ impl Capability {
             Self::IndexingReindex => "indexing:reindex",
             Self::AgentExecute => "agent:execute",
             Self::AgentDelegate => "agent:delegate",
+            Self::AgentSessionCreate => "agent:session:create",
+            Self::AgentSessionRead => "agent:session:read",
+            Self::AgentRunCreate => "agent:run:create",
+            Self::AgentRunRead => "agent:run:read",
+            Self::AgentRunCancel => "agent:run:cancel",
+            Self::AgentRunResume => "agent:run:resume",
             Self::SecurityManage => "security:manage",
             Self::CredentialsManage => "credentials:manage",
             Self::ApprovalsManage => "approvals:manage",
@@ -385,6 +415,12 @@ impl FromStr for Capability {
             "indexing:reindex" => Ok(Self::IndexingReindex),
             "agent:execute" => Ok(Self::AgentExecute),
             "agent:delegate" => Ok(Self::AgentDelegate),
+            "agent:session:create" => Ok(Self::AgentSessionCreate),
+            "agent:session:read" => Ok(Self::AgentSessionRead),
+            "agent:run:create" => Ok(Self::AgentRunCreate),
+            "agent:run:read" => Ok(Self::AgentRunRead),
+            "agent:run:cancel" => Ok(Self::AgentRunCancel),
+            "agent:run:resume" => Ok(Self::AgentRunResume),
             "security:manage" => Ok(Self::SecurityManage),
             "credentials:manage" => Ok(Self::CredentialsManage),
             "approvals:manage" => Ok(Self::ApprovalsManage),
@@ -594,6 +630,12 @@ pub enum PolicyAction {
     DuplicateArchive,
     IndexingRead,
     IndexingReindex,
+    AgentSessionCreate,
+    AgentSessionRead,
+    AgentRunCreate,
+    AgentRunRead,
+    AgentRunCancel,
+    AgentRunResume,
     SecurityRead,
     CredentialManage { target_is_privileged: bool },
     PrincipalPermissionsManage,
@@ -640,6 +682,12 @@ impl PolicyAction {
             Self::DuplicateArchive => "duplicate.archive",
             Self::IndexingRead => "indexing.read",
             Self::IndexingReindex => "indexing.reindex",
+            Self::AgentSessionCreate => "agent.session.create",
+            Self::AgentSessionRead => "agent.session.read",
+            Self::AgentRunCreate => "agent.run.create",
+            Self::AgentRunRead => "agent.run.read",
+            Self::AgentRunCancel => "agent.run.cancel",
+            Self::AgentRunResume => "agent.run.resume",
             Self::SecurityRead => "security.read",
             Self::CredentialManage { .. } => "credentials.manage",
             Self::PrincipalPermissionsManage => "principals.permissions.manage",
@@ -664,6 +712,12 @@ impl PolicyAction {
             Self::ReviewResolve(_) => Capability::ReviewDecide,
             Self::IndexingRead => Capability::IndexingRead,
             Self::IndexingReindex => Capability::IndexingReindex,
+            Self::AgentSessionCreate => Capability::AgentSessionCreate,
+            Self::AgentSessionRead => Capability::AgentSessionRead,
+            Self::AgentRunCreate => Capability::AgentRunCreate,
+            Self::AgentRunRead => Capability::AgentRunRead,
+            Self::AgentRunCancel => Capability::AgentRunCancel,
+            Self::AgentRunResume => Capability::AgentRunResume,
             Self::SecurityRead | Self::PrincipalPermissionsManage => Capability::SecurityManage,
             Self::CredentialManage { .. } => Capability::CredentialsManage,
             Self::ApprovalRead | Self::ApprovalCreate | Self::ApprovalDecide => {
@@ -751,6 +805,10 @@ fn check_principal_type_boundaries(
                 | PolicyAction::DuplicateArchive
                 | PolicyAction::ReviewResolve(_)
                 | PolicyAction::ReviewRescan
+                | PolicyAction::AgentSessionCreate
+                | PolicyAction::AgentRunCreate
+                | PolicyAction::AgentRunCancel
+                | PolicyAction::AgentRunResume
         )
     {
         return Some(PolicyDecision::Deny {

@@ -3,16 +3,26 @@
 //! Defines repository traits, vector storage ports, embedding/extraction contracts,
 //! transactional outbox interfaces, and application-level use cases.
 
+pub mod agent;
 pub mod analysis;
 pub mod context;
 pub mod error;
 pub mod indexing;
+pub mod llm;
 pub mod ports;
 pub mod retrieval;
 pub mod reviews;
 pub mod security;
 pub mod use_cases;
 
+pub use agent::{
+    AgentContextCompiler, AgentRunClaimed, AgentRuntimeRepository, AgentRuntimeSettings,
+    AgentRuntimeSupervisor, AgentSessionManager, CancelRunOutcome, CompiledModelInput,
+    CompleteRunCommand, CompleteRunResult, CreateAgentSessionCommand, CreateQueuedRunCommand,
+    DeferredRunIdempotency, FinalizeRunFailureCommand, FinalizeRunResult, NewAgentRunCheckpoint,
+    NewAgentRunEvent, PendingRunIdempotency, QueuedRunCreated, ResumeRunOutcome,
+    RuntimeStartupRecoveryReport,
+};
 pub use analysis::{
     AnalyzeMemoryInput, AnalyzeMemoryResult, AnalyzeMemoryUseCase,
     DEFAULT_ANALYSIS_CANDIDATE_LIMIT, MAX_ANALYSIS_CANDIDATE_LIMIT,
@@ -29,6 +39,11 @@ pub use error::ApplicationError;
 pub use indexing::{
     GetIndexingHealthUseCase, IndexingHealthReport, OutboxBatchReport, ProcessOutboxBatchUseCase,
     ReindexMemoriesUseCase, ReindexMode, ReindexReport, build_memory_vector_point,
+};
+pub use llm::{
+    ModelCompletion, ModelConfiguration, ModelFinishReason, ModelMessage, ModelMessageRole,
+    ModelProvider, ModelProviderError, ModelProviderHealth, ModelRequest, ModelStream,
+    ModelStreamEvent, ModelUsage,
 };
 pub use ports::{
     DeferredVersionIdempotency, DenseSparseEmbedding, DependencyCheckResult, DependencyHealthState,

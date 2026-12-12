@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use pallavi_application::{
-    ArchiveMemoryUseCase, AssembleContextUseCase, CheckReadinessUseCase, ContextAssemblyPolicy,
+    AgentContextCompiler, AgentRuntimeSupervisor, AgentSessionManager, ArchiveMemoryUseCase,
+    AssembleContextUseCase, CheckReadinessUseCase, ContextAssemblyPolicy,
     CreateManualMemoryUseCase, CreateMemoryVersionUseCase, DeleteMemoryUseCase, DependencyProbe,
     EnsureVectorCollectionUseCase, GetIndexingHealthUseCase, GetIngestionHealthUseCase,
     GetMemoryHistoryUseCase, GetMemoryUseCase, IngestMemoryUseCase, ListMemoriesUseCase,
@@ -10,16 +11,16 @@ use pallavi_application::{
     ReviewManagementUseCase, SearchMemoriesUseCase, SecurityGovernanceUseCase, build_token_counter,
 };
 use pallavi_infrastructure::{
-    AppConfig, HttpAiWorkerClient, PgHealthProbe, PgIdempotencyStore, PgMemoryRepository,
-    PgMemoryReviewStore, PgOutboxRepository, PgSecurityStore, PgTransactionalMemoryStore,
-    QdrantHealthProbe, QdrantVectorStore, connect_pool, connect_pool_lazy, init_tracing,
-    run_migrations,
+    AppConfig, GeminiModelProvider, HttpAiWorkerClient, PgAgentRuntimeStore, PgHealthProbe,
+    PgIdempotencyStore, PgMemoryRepository, PgMemoryReviewStore, PgOutboxRepository,
+    PgSecurityStore, PgTransactionalMemoryStore, QdrantHealthProbe, QdrantVectorStore,
+    connect_pool, connect_pool_lazy, init_tracing, run_migrations,
 };
 use tokio::net::TcpListener;
 
 use pallavi_api::build_router;
 use pallavi_api::state::{
-    AppState, MemoryServices, ReviewServices, SecurityServices, SemanticServices,
+    AgentServices, AppState, MemoryServices, ReviewServices, SecurityServices, SemanticServices,
 };
 
 #[tokio::main]
@@ -71,13 +72,24 @@ async fn main() -> anyhow::Result<()> {
     );
     let memory_repo = Arc::new(PgMemoryRepository::new(pg_pool.clone()));
     let outbox_repo = Arc::new(PgOutboxRepository::new(pg_pool.clone()));
-    let app_state = build_app_state(
+    let (app_state, agent_supervisor) = build_app_state(
         &config,
         pg_pool,
         &qdrant_store,
         ai_worker.clone(),
         memory_repo.clone(),
         outbox_repo.clone(),
+    )
+    .context("failed building PALLAVI application state")?;
+
+    let recovery_report = agent_supervisor
+        .recover_on_startup()
+        .await
+        .context("failed recovering PALLAVI agent runtime state on startup")?;
+    tracing::info!(
+        marked_interrupted = recovery_report.marked_interrupted,
+        requeued_runs = recovery_report.requeued_runs,
+        "agent runtime startup recovery finished"
     );
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
@@ -117,6 +129,7 @@ async fn main() -> anyhow::Result<()> {
         .context("HTTP server terminated with error")?;
 
     let _ = shutdown_tx.send(true);
+    agent_supervisor.shutdown();
     if let Some(handle) = outbox_worker_handle {
         let _ = handle.await;
     }
@@ -132,7 +145,7 @@ fn build_app_state(
     ai_worker: Arc<HttpAiWorkerClient>,
     memory_repo: Arc<PgMemoryRepository>,
     outbox_repo: Arc<PgOutboxRepository>,
-) -> AppState {
+) -> anyhow::Result<(AppState, Arc<AgentRuntimeSupervisor>)> {
     let transactional_store = Arc::new(PgTransactionalMemoryStore::new(pg_pool.clone()));
     let idempotency_store = Arc::new(PgIdempotencyStore::new(pg_pool.clone()));
     let review_store = Arc::new(PgMemoryReviewStore::new(pg_pool.clone()));
@@ -158,6 +171,56 @@ fn build_app_state(
         max_document_bytes: config.ingestion.max_document_bytes,
     };
 
+    let semantic_services = build_semantic_services(
+        config,
+        qdrant_store,
+        ai_worker,
+        memory_repo.clone(),
+        outbox_repo,
+    );
+    let review_manager = Arc::new(ReviewManagementUseCase::new(
+        memory_repo,
+        review_store.clone(),
+    ));
+    let review_services = ReviewServices {
+        manager: review_manager.clone(),
+        rescan: Arc::new(RescanReviewsUseCase::new(
+            review_store,
+            review_manager,
+            semantic_services.analyze.clone(),
+        )),
+        idempotency: Some(idempotency_store.clone()),
+    };
+
+    let security_services = build_security_services(config, pg_pool.clone());
+    let (agent_services, agent_supervisor) = build_agent_services(
+        config,
+        pg_pool.clone(),
+        semantic_services.context.clone(),
+        security_services.repo.clone(),
+        idempotency_store,
+    )?;
+
+    let probes: Vec<Arc<dyn DependencyProbe>> = vec![
+        Arc::new(PgHealthProbe::new(pg_pool, config.database.connect_timeout)),
+        Arc::new(QdrantHealthProbe::new(qdrant_store.as_ref().clone())),
+    ];
+    let readiness_use_case = Arc::new(CheckReadinessUseCase::new(probes));
+    let state = AppState::with_memory_services(readiness_use_case, memory_services)
+        .with_semantic_services(semantic_services)
+        .with_review_services(review_services)
+        .with_security_services(security_services)
+        .with_agent_services(agent_services);
+    Ok((state, agent_supervisor))
+}
+
+fn build_semantic_services(
+    config: &AppConfig,
+    qdrant_store: &Arc<QdrantVectorStore>,
+    ai_worker: Arc<HttpAiWorkerClient>,
+    memory_repo: Arc<PgMemoryRepository>,
+    outbox_repo: Arc<PgOutboxRepository>,
+) -> SemanticServices {
     let search_use_case = Arc::new(
         SearchMemoriesUseCase::new(
             ai_worker.clone(),
@@ -174,12 +237,11 @@ fn build_app_state(
     );
     let token_counter = build_token_counter(config.context.target_tokenizer.as_deref());
     let context_policy = build_context_policy(&config.context);
-
     let analyze_use_case = Arc::new(pallavi_application::AnalyzeMemoryUseCase::new(
         memory_repo.clone(),
         search_use_case.clone(),
     ));
-    let semantic_services = SemanticServices {
+    SemanticServices {
         search: search_use_case.clone(),
         context: Arc::new(AssembleContextUseCase::new(
             search_use_case,
@@ -187,10 +249,10 @@ fn build_app_state(
             context_policy,
             config.indexing.rrf_k,
         )),
-        analyze: analyze_use_case.clone(),
+        analyze: analyze_use_case,
         reindex: Arc::new(
             ReindexMemoriesUseCase::new(
-                memory_repo.clone(),
+                memory_repo,
                 outbox_repo.clone(),
                 ai_worker.clone(),
                 qdrant_store.clone(),
@@ -208,32 +270,46 @@ fn build_app_state(
             )
             .with_reranker(ai_worker),
         ),
-    };
-    let review_manager = Arc::new(ReviewManagementUseCase::new(
-        memory_repo,
-        review_store.clone(),
+    }
+}
+
+fn build_agent_services(
+    config: &AppConfig,
+    pg_pool: pallavi_infrastructure::PgPool,
+    context_use_case: Arc<AssembleContextUseCase>,
+    security_repo: Arc<dyn pallavi_application::SecurityRepository>,
+    idempotency_store: Arc<PgIdempotencyStore>,
+) -> anyhow::Result<(AgentServices, Arc<AgentRuntimeSupervisor>)> {
+    let agent_store = Arc::new(PgAgentRuntimeStore::new(pg_pool));
+    let gemini_provider = Arc::new(
+        GeminiModelProvider::from_config(&config.llm.to_gemini_config())
+            .map_err(|err| anyhow::anyhow!("failed initializing Gemini model provider: {err}"))?,
+    );
+    let agent_settings = config.agent_runtime.to_runtime_settings(&config.llm);
+    let context_compiler = Arc::new(AgentContextCompiler::new(
+        Some(context_use_case),
+        agent_settings.clone(),
     ));
-    let review_services = ReviewServices {
-        manager: review_manager.clone(),
-        rescan: Arc::new(RescanReviewsUseCase::new(
-            review_store,
-            review_manager,
-            analyze_use_case,
-        )),
+    let agent_session_manager = Arc::new(AgentSessionManager::new(
+        agent_store.clone(),
+        Some(security_repo.clone()),
+        agent_settings.default_agent_key.clone(),
+    ));
+    let agent_supervisor = AgentRuntimeSupervisor::new(
+        agent_store,
+        gemini_provider.clone(),
+        context_compiler,
+        Some(security_repo),
+        agent_settings,
+    );
+    let agent_services = AgentServices {
+        session_manager: agent_session_manager,
+        supervisor: agent_supervisor.clone(),
+        model_provider: gemini_provider,
         idempotency: Some(idempotency_store),
+        sse_heartbeat_interval: config.agent_runtime.sse_heartbeat_interval,
     };
-
-    let security_services = build_security_services(config, pg_pool.clone());
-
-    let probes: Vec<Arc<dyn DependencyProbe>> = vec![
-        Arc::new(PgHealthProbe::new(pg_pool, config.database.connect_timeout)),
-        Arc::new(QdrantHealthProbe::new(qdrant_store.as_ref().clone())),
-    ];
-    let readiness_use_case = Arc::new(CheckReadinessUseCase::new(probes));
-    AppState::with_memory_services(readiness_use_case, memory_services)
-        .with_semantic_services(semantic_services)
-        .with_review_services(review_services)
-        .with_security_services(security_services)
+    Ok((agent_services, agent_supervisor))
 }
 
 fn build_security_services(

@@ -10,8 +10,10 @@ repository.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+bytes = "1.12.2"
 chrono.workspace = true
 dotenvy.workspace = true
+futures-core = "0.3.34"
 qdrant-client.workspace = true
 reqwest.workspace = true
 pallavi-application.workspace = true

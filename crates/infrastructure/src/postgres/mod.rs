@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod idempotency;
 pub mod outbox;
 pub mod reviews;
@@ -28,6 +29,7 @@ use crate::postgres::idempotency::complete_idempotency_tx;
 use crate::postgres::outbox::insert_outbox_event_tx;
 use crate::postgres::reviews::mark_reviews_stale_for_memory_tx;
 
+pub use agent::PgAgentRuntimeStore;
 pub use idempotency::PgIdempotencyStore;
 pub use outbox::PgOutboxRepository;
 pub use reviews::PgMemoryReviewStore;

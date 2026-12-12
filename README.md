@@ -3,9 +3,9 @@
 **PALLAVI** is a modular, local-first Personal AI Agent infrastructure engineered with a **Rust (Edition 2024)** core, a **Python 3.12+ FastAPI** AI/ML inference worker, **PostgreSQL** as the authoritative structured memory store, and **Qdrant** as the vector search index.
 
 > **Repository:** <https://github.com/kPriyadharsan/PALLAVI>  
-> **Current Phase:** Milestones 01–05.1 (Foundation, Ingestion, Crash Recovery, Semantic Retrieval, Reranking, Context Assembly & Temporal Lifecycle)  
+> **Current Phase:** Milestones 01–07.1 (Foundation, Ingestion, Crash Recovery, Semantic Retrieval, Reranking, Context Assembly, Temporal Lifecycle, Review/Consolidation, Security Harness & Durable Agent Runtime)  
 > **Architecture Reference:** [docs/architecture.md](docs/architecture.md)  
-> **Guides:** [Semantic Memory](docs/semantic_memory.md) | [Reranking](docs/reranking.md) | [Context Assembly](docs/context_assembly.md) | [Lifecycle & Versioning](docs/lifecycle_versioning.md) | [Deduplication](docs/memory_deduplication.md) | [Conflict Detection](docs/memory_conflict_detection.md) | [Review Workflow](docs/memory_review_workflow.md) | [Consolidation Policy](docs/memory_consolidation_policy.md)
+> **Guides:** [Agent Harness](docs/agent_harness.md) | [Agent Runtime](docs/agent_runtime.md) | [Sessions & Runs](docs/agent_sessions_and_runs.md) | [Gemini Provider](docs/gemini_provider.md) | [SSE Streaming](docs/agent_streaming.md) | [Semantic Memory](docs/semantic_memory.md) | [Reranking](docs/reranking.md) | [Context Assembly](docs/context_assembly.md) | [Security](docs/security_architecture.md)
 
 ---
 
@@ -385,6 +385,48 @@ See [`docs/security_architecture.md`](docs/security_architecture.md) and [`docs/
 
 ---
 
+## Durable Agent Runtime & Streaming (Milestone 07.1)
+
+PALLAVI hosts an integrated sequential Agent Runtime directly inside `pallavi-api` using independent principal-owned sessions, PostgreSQL persistence/checkpointing, and native Google Gemini SSE streaming. Configure your Gemini API key in your local untracked `.env` (never commit `.env`):
+
+```env
+PALLAVI_GEMINI_API_KEY=<your-gemini-api-key>
+PALLAVI_GEMINI_MODEL=gemini-3.8-flash
+PALLAVI_AGENT_MAX_CONCURRENT_RUNS=1
+```
+
+Inspect runtime health cleanly without exposing secrets:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8080/api/v1/agent/health
+```
+
+Run a complete authenticated PowerShell session + SSE turn (requires an owner/user Bearer token created via `pallavi-cli`):
+
+```powershell
+$headers = @{ Authorization = "Bearer $env:PALLAVI_TOKEN" }
+
+# 1. Create an isolated session
+$sess = Invoke-RestMethod -Method Post http://127.0.0.1:8080/api/v1/agent/sessions `
+  -Headers $headers -ContentType "application/json" -Body '{"title":"Quick Check"}'
+
+# 2. Enqueue sequential run (Idempotency-Key optional)
+$runHeaders = @{ Authorization = "Bearer $env:PALLAVI_TOKEN"; "Idempotency-Key" = "turn-001" }
+$runResp = Invoke-RestMethod -Method Post "http://127.0.0.1:8080/api/v1/agent/sessions/$($sess.id)/runs" `
+  -Headers $runHeaders -ContentType "application/json" -Body '{"input":"What do you know about my workspace?"}'
+
+# 3. Consume SSE stream (disconnecting does NOT cancel the run)
+curl.exe -N -H "Authorization: Bearer $env:PALLAVI_TOKEN" "http://127.0.0.1:8080$($runResp.stream_url)"
+
+# Or cancel explicitly / resume an interrupted run:
+# Invoke-RestMethod -Method Post "http://127.0.0.1:8080/api/v1/agent/runs/$($runResp.run.id)/cancel" -Headers $headers
+# Invoke-RestMethod -Method Post "http://127.0.0.1:8080/api/v1/agent/runs/$($runResp.run.id)/resume" -Headers $headers
+```
+
+Browser/frontend callers that pass `Authorization: Bearer <token>` and `Last-Event-ID` headers should use `fetch()` with `ReadableStream` rather than standard `EventSource` (see [`docs/agent_streaming.md`](docs/agent_streaming.md)).
+
+---
+
 ## Verification & Tests
 
 Run all formatting, Clippy, Rust unit/API tests, and Python tests:
@@ -436,6 +478,12 @@ cargo test -p pallavi-infrastructure --test review_consolidation -- --ignored
 
 # 10. Live M06 security harness, bootstrap, credential rotation/revocation, anti-TOCTOU approval & immutable audit trigger suite (isolated DB)
 cargo test -p pallavi-infrastructure --test security_harness -- --ignored
+
+# 11. Live M07.1 Agent Runtime session isolation, sequential Postgres locks, idempotency & crash/resume recovery (isolated DB)
+cargo test -p pallavi-infrastructure --test agent_runtime -- --ignored
+
+# 12. Optional external Gemini Developer API live smoke test (explicitly opted-in only when PALLAVI_AGENT_LIVE_GEMINI_TEST=true & key present)
+cargo test -p pallavi-infrastructure --test agent_runtime live_gemini_smoke_test -- --ignored --nocapture
 ```
 
 To run all unit + isolated integration checks together:

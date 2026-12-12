@@ -1,6 +1,16 @@
 use utoipa::OpenApi;
 
 use crate::error::{ErrorDetail, ErrorResponse};
+use crate::routes::agent::{
+    __path_agent_health, __path_cancel_agent_run, __path_create_agent_session,
+    __path_get_agent_run, __path_get_agent_session, __path_list_agent_session_messages,
+    __path_list_agent_sessions, __path_resume_agent_run, __path_start_agent_run,
+    __path_stream_agent_run_events, AgentMessageDto, AgentRunCheckpointDto,
+    AgentRunDetailHttpResponse, AgentRunDto, AgentRunEventDto, AgentRunReasonHttpRequest,
+    AgentRuntimeHealthHttpResponse, AgentSessionDto, AgentSessionListHttpResponse,
+    AgentSessionMessagesHttpResponse, CancelAgentRunHttpResponse, CreateAgentRunHttpResponse,
+    CreateAgentSessionHttpRequest, ResumeAgentRunHttpResponse, StartAgentRunHttpRequest,
+};
 use crate::routes::health::{
     __path_health_live, __path_health_ready, DependencyHealthDto, LivenessResponse,
     ReadinessResponse,
@@ -55,10 +65,11 @@ use crate::routes::semantic::{
     info(
         title = "PALLAVI Core API",
         version = "0.1.0",
-        description = "PALLAVI Personal AI Agent infrastructure API — Milestones 01–06 Security Harness, Temporal Lifecycle, Review/Consolidation & Context Assembly",
+        description = "PALLAVI Personal AI Agent infrastructure API — Milestones 01–07.1 Durable Agent Runtime, Security Harness, Temporal Lifecycle, Review/Consolidation & Context Assembly",
         license(name = "MIT OR Apache-2.0")
     ),
     tags(
+        (name = "agent", description = "Durable PALLAVI agent sessions, sequential runs, SSE streaming, cancellation, and restart recovery"),
         (name = "health", description = "Liveness and dependency readiness probes"),
         (name = "memories", description = "Authoritative memory creation, ingestion, versioning, history, retrieval, and deletion"),
         (name = "reviews", description = "Persistent duplicate/conflict review workflows, audit history, and controlled archival"),
@@ -105,9 +116,34 @@ use crate::routes::semantic::{
         approve_request,
         reject_request,
         list_audit_events,
+        agent_health,
+        create_agent_session,
+        list_agent_sessions,
+        get_agent_session,
+        list_agent_session_messages,
+        start_agent_run,
+        get_agent_run,
+        stream_agent_run_events,
+        cancel_agent_run,
+        resume_agent_run,
     ),
     components(
         schemas(
+            AgentRuntimeHealthHttpResponse,
+            CreateAgentSessionHttpRequest,
+            StartAgentRunHttpRequest,
+            AgentRunReasonHttpRequest,
+            AgentSessionDto,
+            AgentSessionListHttpResponse,
+            AgentMessageDto,
+            AgentSessionMessagesHttpResponse,
+            AgentRunDto,
+            AgentRunCheckpointDto,
+            AgentRunEventDto,
+            CreateAgentRunHttpResponse,
+            AgentRunDetailHttpResponse,
+            CancelAgentRunHttpResponse,
+            ResumeAgentRunHttpResponse,
             LivenessResponse,
             ReadinessResponse,
             DependencyHealthDto,

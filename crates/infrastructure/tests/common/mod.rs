@@ -34,6 +34,7 @@ pub struct TestFixtureTracker {
     relationship_ids: Vec<Uuid>,
     approval_ids: Vec<Uuid>,
     principal_ids: Vec<Uuid>,
+    agent_session_ids: Vec<Uuid>,
     idempotency_keys: Vec<(String, String)>,
     qdrant_collections: Vec<(QdrantConfig, String)>,
 }
@@ -65,6 +66,10 @@ impl TestFixtureTracker {
 
     pub fn track_principal(&mut self, id: Uuid) {
         self.principal_ids.push(id);
+    }
+
+    pub fn track_agent_session(&mut self, id: Uuid) {
+        self.agent_session_ids.push(id);
     }
 
     pub fn track_idempotency(&mut self, endpoint: impl Into<String>, key: impl Into<String>) {
@@ -179,6 +184,15 @@ async fn cleanup_tracked_fixtures(pool: &PgPool, tracker: &Arc<Mutex<TestFixture
         .await;
     }
 
+    if !snapshot.agent_session_ids.is_empty() || !snapshot.principal_ids.is_empty() {
+        let _ =
+            sqlx::query("DELETE FROM agent_sessions WHERE id = ANY($1) OR principal_id = ANY($2)")
+                .bind(&snapshot.agent_session_ids)
+                .bind(&snapshot.principal_ids)
+                .execute(pool)
+                .await;
+    }
+
     if !snapshot.principal_ids.is_empty() {
         let _ = sqlx::query("DELETE FROM api_credentials WHERE principal_id = ANY($1)")
             .bind(&snapshot.principal_ids)
@@ -206,7 +220,11 @@ async fn cleanup_tracked_fixtures(pool: &PgPool, tracker: &Arc<Mutex<TestFixture
         .await;
     }
 
-    for (qcfg, col_name) in snapshot.qdrant_collections {
+    cleanup_tracked_qdrant_collections(snapshot.qdrant_collections).await;
+}
+
+async fn cleanup_tracked_qdrant_collections(collections: Vec<(QdrantConfig, String)>) {
+    for (qcfg, col_name) in collections {
         // Guardrail: never delete anything other than ephemeral test collections.
         if !(col_name.starts_with("pallavi_it_") || col_name.starts_with("pallavi_real_bge_")) {
             continue;

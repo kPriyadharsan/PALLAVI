@@ -28,6 +28,7 @@ if ($IncludeIntegrationTests) {
     cargo test -p pallavi-infrastructure --test postgres_ingestion -- --ignored
     cargo test -p pallavi-infrastructure --test qdrant_semantic -- --ignored
     cargo test -p pallavi-infrastructure --test security_harness -- --ignored
+    cargo test -p pallavi-infrastructure --test agent_runtime -- --ignored
     if ($IncludeRealModelTest) {
         cargo test -p pallavi-infrastructure --test real_bge_m3 -- --ignored
     }

@@ -22,7 +22,7 @@ pallavi-application = { path = "crates/application" }
 pallavi-infrastructure = { path = "crates/infrastructure" }
 
 # Async & Web
-tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "signal", "time", "net"] }
+tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net"] }
 axum = "0.8.9"
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.6.8", features = ["cors", "trace", "timeout", "request-id", "util"] }

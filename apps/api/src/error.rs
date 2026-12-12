@@ -129,7 +129,11 @@ impl From<ApplicationError> for ApiError {
             }
             ApplicationError::Configuration(ref msg) => {
                 tracing::error!(error = %msg, "configuration error handled by API");
-                Self::internal()
+                Self::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "configuration_error",
+                    msg.clone(),
+                )
             }
         }
     }

@@ -1,10 +1,12 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use pallavi_application::{
-    AnalyzeMemoryUseCase, ArchiveMemoryUseCase, AssembleContextUseCase, CheckReadinessUseCase,
-    CreateManualMemoryUseCase, CreateMemoryVersionUseCase, DeleteMemoryUseCase,
-    GetIndexingHealthUseCase, GetIngestionHealthUseCase, GetMemoryHistoryUseCase, GetMemoryUseCase,
-    IdempotencyStore, IngestMemoryUseCase, ListMemoriesUseCase, ReindexMemoriesUseCase,
+    AgentRuntimeSupervisor, AgentSessionManager, AnalyzeMemoryUseCase, ArchiveMemoryUseCase,
+    AssembleContextUseCase, CheckReadinessUseCase, CreateManualMemoryUseCase,
+    CreateMemoryVersionUseCase, DeleteMemoryUseCase, GetIndexingHealthUseCase,
+    GetIngestionHealthUseCase, GetMemoryHistoryUseCase, GetMemoryUseCase, IdempotencyStore,
+    IngestMemoryUseCase, ListMemoriesUseCase, ModelProvider, ReindexMemoriesUseCase,
     RescanReviewsUseCase, ReviewManagementUseCase, SearchMemoriesUseCase,
     SecurityGovernanceUseCase, SecurityRepository,
 };
@@ -52,6 +54,16 @@ pub struct SecurityServices {
     pub auth_enabled: bool,
 }
 
+/// Container for M07.1 durable Agent Runtime session, supervisor, and streaming services.
+#[derive(Clone)]
+pub struct AgentServices {
+    pub session_manager: Arc<AgentSessionManager>,
+    pub supervisor: Arc<AgentRuntimeSupervisor>,
+    pub model_provider: Arc<dyn ModelProvider>,
+    pub idempotency: Option<Arc<dyn IdempotencyStore>>,
+    pub sse_heartbeat_interval: Duration,
+}
+
 /// Shared immutable application state injected into Axum route handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -62,6 +74,7 @@ pub struct AppState {
     pub semantic_services: Option<SemanticServices>,
     pub review_services: Option<ReviewServices>,
     pub security_services: Option<SecurityServices>,
+    pub agent_services: Option<AgentServices>,
 }
 
 impl AppState {
@@ -75,6 +88,7 @@ impl AppState {
             semantic_services: None,
             review_services: None,
             security_services: None,
+            agent_services: None,
         }
     }
 
@@ -91,6 +105,7 @@ impl AppState {
             semantic_services: None,
             review_services: None,
             security_services: None,
+            agent_services: None,
         }
     }
 
@@ -112,6 +127,13 @@ impl AppState {
     #[must_use]
     pub fn with_security_services(mut self, security_services: SecurityServices) -> Self {
         self.security_services = Some(security_services);
+        self
+    }
+
+    /// Attaches Milestone 07.1 durable Agent Runtime session, supervisor, and streaming services.
+    #[must_use]
+    pub fn with_agent_services(mut self, agent_services: AgentServices) -> Self {
+        self.agent_services = Some(agent_services);
         self
     }
 
